@@ -9,6 +9,17 @@
   <meta name="robots" content="noindex">
   <meta name="color-scheme" content="dark light">
   <link rel="icon" href="/gkson-lab/favicon.svg" type="image/svg+xml">
+  <!-- Sentry: errors and page-load timings, so breakages get noticed. No replay, no cookies, no IPs, no console lines. -->
+  <script src="https://browser.sentry-cdn.com/11.23.0/bundle.tracing.min.js" integrity="sha384-2YbXV5KQkGzJTAMFjIh8BNUmVNA5y7Y/x5XVi3Yck30DjyxfL8gCvuu2kKpqrYdw" crossorigin="anonymous"></script>
+  <script>
+    window.Sentry && Sentry.init({
+      dsn: "https://a101c095a9670111b48871c954d66f42@o4512556870402048.ingest.us.sentry.io/4512556991905792",
+      environment: /^(localhost|127\.|\[::1\]|$)/.test(location.hostname) ? "development" : "production",
+      integrations: [Sentry.browserTracingIntegration()],
+      tracesSampleRate: 0.1,
+      beforeBreadcrumb: function (b) { return b.category === "console" ? null : b; }
+    });
+  </script>
   <script>
     (function () {
       var root = document.documentElement, theme = null, split = null;
