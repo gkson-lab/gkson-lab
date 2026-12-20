@@ -420,6 +420,15 @@ input[type="range"]::-moz-range-thumb { width: 24px; height: 24px; border-radius
 .seg input:checked + span { border-color: var(--accent); color: var(--accent); }
 .seg input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
 
+.styles { display: flex; flex-wrap: wrap; gap: 6px; }
+.style-opt { position: relative; }
+.style-opt input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+.style-opt > span { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 16px 0 12px; border-radius: var(--r-ctl); border: 1px solid var(--line); cursor: pointer; }
+.style-opt:first-child > span { padding-left: 16px; }
+.style-opt .badge { width: 20px; height: 20px; box-shadow: none; }
+.style-opt input:checked + span { border-color: var(--accent); color: var(--accent); }
+.style-opt input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+.field.off { opacity: .45; }
 .export-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .pgn-label { color: var(--muted); font-size: .875rem; margin-bottom: -12px; }
 .pgn { width: 100%; resize: vertical; background: var(--panel); border: 1px solid var(--line); padding: 12px; font-variation-settings: "MONO" 1; font-size: .8125rem; line-height: 1.5; }

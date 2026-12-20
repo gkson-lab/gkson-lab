@@ -34,6 +34,7 @@ Dial: ENERGY 3 / RHYTHM 4 / MOTION 2
 | eval bar | the same number the grades come from, so a grade never looks arbitrary. |
 | best-move arrow when looking back | a non-best move is only useful if you can see what was better. |
 | win-chance graph in review | shows where the game turned; the coloured dots are the moves that turned it. |
+| one-grade engine mode | makes the grades something you play against, not just read: a blunders-only engine to practise punishing, a tricky-only one to practise spotting traps. |
 | piece slide (160ms) | tells you which piece the engine just moved. skipped for drag drops and reduced motion. |
 
 ## 3. palette & measured contrast
@@ -103,6 +104,15 @@ move's. first match wins:
 8. **good**: 5% or less. 9. **miss**: 10%+ lost from a 75%+ position while staying at 40%+.
 10. **inaccuracy**: 10% or less. 11. **mistake**: 20% or less. 12. **blunder**: more than 20%.
 
+**speed.** each position is graded while it's being thought about (two grader workers when the machine has 4+
+cores), so a move's grade is usually ready the moment it's played. each grading posts a quick first pass
+(about 0.1s) and then a deeper one; a grade can move one step when the deeper pass lands. moves already 3.5+
+pawns behind get a shallower search, since their grade won't change.
+
+**one-grade mode.** the engine grades all its moves (book ignored) and plays the requested grade, strongest first
+for brilliant/great/tricky/best and at random among them for the rest. with none available it walks a fixed list of
+neighbouring grades and takes the move closest to the asked-for win-chance loss (blunders only: the biggest loss).
+
 accuracy per move = `103.1668 * e^(-0.04354 * loss%) - 3.1669`, averaged per side.
 
 ## 6. states
@@ -111,6 +121,8 @@ accuracy per move = `103.1668 * e^(-0.04354 * loss%) - 3.1669`, averaged per sid
 - **every move:** loading = skeleton rows + `aria-busy`; terminal position = "no moves left to grade"; error = what
   failed + "try again" (restarts the grader); success = all 12 grades, empty ones say "none".
 - **engine:** thinking = "thinking" next to its name and in the status line; error = message + "try again".
+  in one-grade mode its name shows the mode ("blunders only") instead of a number.
+- **every move:** while only the quick pass is in, the header says "quick look, refining".
 - **past games:** empty = "no finished games yet"; exports disabled until there is one.
 - **export:** says how many moves are still being graded; copy failure selects the pgn for you.
 - **destructive actions** (resign, clear all) take two presses within 3 seconds.

@@ -850,46 +850,56 @@ function GKChessCore(asWorker) {
   }
 
   // search every root move with an exact score. returns [{m, score}] sorted best first
-  function searchAll(pos, timeMs, maxDepth, minDepth) {
+  // search every root move with an exact score. returns {list: [{m, score, depth}] sorted best first, depth}.
+  // pass an earlier result as 'resume' to keep deepening from where it stopped.
+  function searchAll(pos, timeMs, maxDepth, minDepth, resume) {
     resetSearch(timeMs);
-    var legal = pos.legalMoves();
-    var results = legal.map(function (m) { return { m: m, score: 0, depth: 0 }; });
-    if (!legal.length) return { list: results, depth: 0 };
-    var completed = 0, us = pos.side;
+    var results, completed;
+    if (resume && resume.list.length) {
+      results = resume.list.map(function (r) { return { m: r.m, score: r.score, depth: r.depth }; });
+      completed = resume.depth;
+    } else {
+      var legal = pos.legalMoves();
+      results = legal.map(function (m) { return { m: m, score: 0, depth: 0 }; });
+      completed = 0;
+      if (!legal.length) return { list: results, depth: 0 };
+    }
     minDepth = minDepth || 1;
-    for (var d = 1; d <= maxDepth; d++) {
+    for (var d = completed + 1; d <= maxDepth; d++) {
       var temp = [];
       // search previous best first so the tt fills well
       results.sort(function (a, b) { return b.score - a.score; });
+      var top = results[0].score;
       for (var i = 0; i < results.length; i++) {
         var r = results[i];
+        // a move already 3.5+ pawns behind gets a shallower look: its grade won't change and the time goes to the rest
+        var sd = (d >= 5 && Math.abs(top) < MATE_BOUND && r.score < top - 350) ? d - 2 : d;
         pos.make(r.m);
         var sc;
-        if (d >= 3) {
+        if (sd >= 3) {
           var a = r.score - 60, bt = r.score + 60, delta = 60;
           while (true) {
-            sc = -search(pos, d - 1, -bt, -a, 1, true);
+            sc = -search(pos, sd - 1, -bt, -a, 1, true);
             if (S.stop) break;
             if (sc <= a) { a = Math.max(-INF, a - delta * 4); delta *= 4; }
             else if (sc >= bt) { bt = Math.min(INF, bt + delta * 4); delta *= 4; }
             else break;
           }
-        } else sc = -search(pos, d - 1, -INF, INF, 1, true);
+        } else sc = -search(pos, sd - 1, -INF, INF, 1, true);
         pos.unmake();
-        if (S.stop) break;
+        if (S.stop && d > minDepth) break;
         temp.push(sc);
       }
-      if (S.stop && d > minDepth) break;
-      if (!S.stop || temp.length === results.length) {
+      if (temp.length === results.length && (!S.stop || d <= minDepth)) {
         for (var j = 0; j < results.length; j++) { results[j].score = temp[j]; results[j].depth = d; }
         completed = d;
       }
-      if (S.stop) break;
-      if (now() > S.deadline - timeMs * 0.4) break;
+      if (S.stop && d >= minDepth) break;
+      S.stop = false;
+      if (d >= minDepth && now() > S.deadline - timeMs * 0.4) break;
       // a forced mate everywhere? no need to go deeper
       var allMate = results.every(function (x) { return Math.abs(x.score) > MATE_BOUND; });
       if (allMate && d >= 4) break;
-      if (d >= minDepth) S.stop = false;
     }
     results.sort(function (a, b) { return b.score - a.score; });
     return { list: results, depth: completed };
@@ -1043,7 +1053,9 @@ function GKChessCore(asWorker) {
   }
 
   // ---------- full position analysis (used for classification + "every move") ----------
-  function analyze(startFen, moves, timeMs, lastMoveUci) {
+  // onProgress (optional) gets a quick first result after ~0.1s so a grade can show right away;
+  // the returned result is the deeper one, with traps checked.
+  function analyze(startFen, moves, timeMs, lastMoveUci, onProgress) {
     var pos = buildPos(startFen, moves);
     var legal = pos.legalMoves();
     var res = { fen: pos.fen(), side: pos.side, legalCount: legal.length, moves: [], depth: 0, book: bookMoves(pos), bestPv: [], evalScore: 0 };
@@ -1053,55 +1065,103 @@ function GKChessCore(asWorker) {
       return res;
     }
     var t0 = now();
-    var mainBudget = timeMs * 0.72;
-    var sa = searchAll(pos, mainBudget, 64, 2);
-    res.depth = sa.depth;
-    var lastTo = lastMoveUci ? nameSq(lastMoveUci.slice(2, 4)) : -1;
-    var lastWasCapture = false;
+    var ctx = { pos: pos, legal: legal, lastTo: lastMoveUci ? nameSq(lastMoveUci.slice(2, 4)) : -1, lastWasCapture: false, threatBefore: 0 };
     if (moves.length) {
       // was the previous move a capture? (for "recapture" exclusion of great moves)
       var prev = buildPos(startFen, moves.slice(0, -1));
       var pm = prev.findUci(moves[moves.length - 1]);
-      lastWasCapture = !!(pm && ((pm >>> 17) & F_CAP));
+      ctx.lastWasCapture = !!(pm && ((pm >>> 17) & F_CAP));
     }
-    var threatBefore = 0;
-    pos.makeNull(); threatBefore = pos.maxThreat(); pos.unmakeNull();
+    pos.makeNull(); ctx.threatBefore = pos.maxThreat(); pos.unmakeNull();
+
+    var quickMs = Math.min(150, timeMs * 0.2);
+    var sa = searchAll(pos, quickMs, 64, 2);
+    if (onProgress && timeMs > quickMs * 2) {
+      fillMoves(res, sa, ctx);
+      res.provisional = true;
+      onProgress(res);
+    }
+    sa = searchAll(pos, Math.max(20, timeMs * 0.72 - (now() - t0)), 64, 2, sa);
+    res = { fen: res.fen, side: res.side, legalCount: res.legalCount, moves: [], depth: 0, book: res.book, bestPv: [], evalScore: 0 };
+    fillMoves(res, sa, ctx);
+
+    // tricky: for decent moves, look for a tempting reply that actually loses for the opponent
+    var bestScore = sa.list[0].score;
+    var trapDepth = Math.max(1, Math.min(sa.depth - 2, 6));
+    for (var i = 0; i < res.moves.length; i++) {
+      if (now() - t0 > timeMs * 1.15) break;
+      var mv = res.moves[i];
+      var loss = winProb(bestScore) - winProb(mv.score);
+      if (loss > 0.05 || Math.abs(mv.score) > MATE_BOUND) continue;
+      var trap = findTrap(pos, sa.list[i].m, mv.score, trapDepth, Math.max(40, timeMs * 0.05));
+      if (trap) mv.trap = trap;
+    }
+    return res;
+  }
+
+  function fillMoves(res, sa, ctx) {
+    var pos = ctx.pos;
+    res.moves = [];
+    res.depth = sa.depth;
     for (var i = 0; i < sa.list.length; i++) {
       var r = sa.list[i], m = r.m, fl = m >>> 17, to = (m >> 7) & 127;
       var captured = (fl & F_EP) ? 100 : ((fl & F_CAP) ? SEEV[pos.b[to] & 7] : 0);
-      var san = pos.san(m, legal);
+      var san = pos.san(m, ctx.legal);
       pos.make(m);
       // material the opponent can now win by capturing, beyond what was already loose
       var threatAfter = pos.maxThreat();
       var givesMate = pos.inCheck() && pos.legalMoves().length === 0;
       pos.unmake();
       var promoGain = ((m >> 14) & 7) ? SEEV[(m >> 14) & 7] - 100 : 0;
-      var sac = !givesMate && (threatAfter - captured - promoGain) >= 200 && threatAfter >= threatBefore + 150;
+      var sac = !givesMate && (threatAfter - captured - promoGain) >= 200 && threatAfter >= ctx.threatBefore + 150;
       // grabbing loose material is never "great", it's just taking what was offered
       var free = !!(fl & F_CAP) && !(fl & F_EP) && seeCapture(pos, m) >= 200;
       res.moves.push({
         uci: moveUci(m), san: san, score: r.score, cp: scoreToCp(r.score), mate: mateIn(r.score),
         sac: sac, trap: null, capture: !!(fl & F_CAP), free: free,
-        recapture: !!(fl & F_CAP) && lastWasCapture && to === lastTo
+        recapture: !!(fl & F_CAP) && ctx.lastWasCapture && to === ctx.lastTo
       });
     }
-    // best line
-    var bestM = sa.list[0].m;
-    res.bestPv = pvFromTT(pos, bestM, 10).map(moveUci);
+    res.bestPv = pvFromTT(pos, sa.list[0].m, 10).map(moveUci);
     res.evalScore = sa.list[0].score;
+  }
 
-    // tricky: for decent moves, look for a tempting reply that actually loses for the opponent
-    var bestScore = sa.list[0].score;
-    var trapDepth = Math.max(1, Math.min(sa.depth - 2, 6));
-    for (i = 0; i < res.moves.length; i++) {
-      if (now() - t0 > timeMs * 1.15) break;
-      var mv = res.moves[i];
-      var loss = winProb(bestScore) - winProb(mv.score);
-      if (loss > 0.05 || Math.abs(mv.score) > MATE_BOUND) continue;
-      var trap = findTrap(pos, sa.list[i].m, mv.score, trapDepth, Math.max(60, timeMs * 0.06));
-      if (trap) mv.trap = trap;
+  // ---------- style mode: the engine plays one grade of move on purpose ----------
+  var STYLE_CHAIN = {
+    brilliant: ['brilliant', 'great', 'tricky', 'best', 'excellent', 'good'],
+    great: ['great', 'brilliant', 'best', 'tricky', 'excellent', 'good'],
+    tricky: ['tricky', 'brilliant', 'great', 'best', 'excellent', 'good'],
+    best: ['best', 'great', 'brilliant', 'tricky', 'excellent', 'good'],
+    excellent: ['excellent', 'good', 'best', 'tricky', 'great', 'brilliant'],
+    good: ['good', 'excellent', 'inaccuracy', 'best', 'tricky'],
+    inaccuracy: ['inaccuracy', 'good', 'mistake', 'miss', 'excellent', 'blunder'],
+    mistake: ['mistake', 'inaccuracy', 'miss', 'blunder', 'good'],
+    miss: ['miss', 'mistake', 'inaccuracy', 'blunder'],
+    blunder: ['blunder', 'mistake', 'miss', 'inaccuracy', 'good']
+  };
+  var STYLE_TOP = { brilliant: 1, great: 1, tricky: 1, best: 1 };
+  // win chance lost that a style aims for when it has to settle for a neighbouring grade
+  var STYLE_AIM = { excellent: 0.01, good: 0.035, inaccuracy: 0.075, mistake: 0.15, miss: 0.15, blunder: 1 };
+  function pickStyled(a, style) {
+    if (!a.moves.length) return null;
+    // book moves would hide what a move really is, so the style ignores the book
+    var cl = classifyAll({ moves: a.moves, book: [], legalCount: a.legalCount });
+    var chain = STYLE_CHAIN[style] || [style];
+    for (var c = 0; c < chain.length; c++) {
+      var group = a.moves.filter(function (m) { return cl[m.uci].cat === chain[c]; });
+      if (!group.length) continue;
+      var pick;
+      if (STYLE_TOP[style]) pick = group[0]; // good grades: the strongest of them
+      else if (c === 0) pick = group[Math.floor(Math.random() * group.length)]; // any of them, so it isn't the same blunder every game
+      else {
+        // settling for a neighbour: the move nearest to what was asked for (for blunders, the worst move there is)
+        var aim = STYLE_AIM[style];
+        pick = group.slice().sort(function (x, y) { return Math.abs(cl[x.uci].loss - aim) - Math.abs(cl[y.uci].loss - aim); })[0];
+      }
+      return { uci: pick.uci, got: chain[c] };
     }
-    return res;
+    var any = STYLE_TOP[style] ? a.moves[0] : a.moves[a.moves.length - 1];
+    return { uci: any.uci, got: cl[any.uci].cat };
   }
 
   // after our move m (scored 'ours' from our side), does the opponent have a natural looking reply
@@ -1170,7 +1230,14 @@ function GKChessCore(asWorker) {
     return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
   }
 
-  function think(startFen, moves, elo) {
+  function think(startFen, moves, elo, style, styleMs) {
+    if (style) {
+      var t1 = now();
+      var an = analyze(startFen, moves, styleMs || 900, moves[moves.length - 1] || null);
+      if (!an.moves.length) return null;
+      var ps = pickStyled(an, style);
+      return { uci: ps.uci, got: ps.got, style: style, analysis: an, score: 0, depth: an.depth, nodes: 0, ms: now() - t1 };
+    }
     var pos = buildPos(startFen, moves);
     var legal = pos.legalMoves();
     if (!legal.length) return null;
@@ -1215,7 +1282,7 @@ function GKChessCore(asWorker) {
 
   var api = {
     START_FEN: START_FEN, Pos: Pos, moveUci: moveUci, sqName: sqName, nameSq: nameSq, to64: to64,
-    buildPos: buildPos, analyze: analyze, think: think, perft: perft, classifyAll: classifyAll,
+    buildPos: buildPos, analyze: analyze, think: think, pickStyled: pickStyled, STYLE_CHAIN: STYLE_CHAIN, perft: perft, classifyAll: classifyAll,
     winProb: winProb, scoreToCp: scoreToCp, mateIn: mateIn, accuracyFromLoss: accuracyFromLoss,
     CATEGORIES: CATEGORIES, strength: strength, bookMoves: bookMoves, ttClear: ttClear,
     MATE: MATE, MATE_BOUND: MATE_BOUND,
@@ -1227,8 +1294,10 @@ function GKChessCore(asWorker) {
       var d = e.data;
       try {
         var out;
-        if (d.cmd === 'think') out = think(d.startFen, d.moves, d.elo);
-        else if (d.cmd === 'analyze') out = analyze(d.startFen, d.moves, d.timeMs, d.lastMove);
+        if (d.cmd === 'think') out = think(d.startFen, d.moves, d.elo, d.style, d.styleMs);
+        else if (d.cmd === 'analyze') out = analyze(d.startFen, d.moves, d.timeMs, d.lastMove, function (partial) {
+          self.postMessage({ id: d.id, ok: true, partial: true, result: partial });
+        });
         else if (d.cmd === 'clear') { ttClear(); out = true; }
         self.postMessage({ id: d.id, ok: true, result: out });
       } catch (err) {

@@ -17,8 +17,13 @@ open `chess/index.html` in a browser. that's it. (serving the folder with any st
   from 2000 it plays properly, deeper as the number goes up, and above about 2600 it's at full strength and extra
   points buy more thinking time per move (up to about 6 seconds at 10000). the number is a dial, not a fide rating:
   a javascript engine in a browser tab is strong, but nothing plays at a real 10000.
-- **grades on the board.** after every move (yours and the engine's) a badge appears on the top-right of the square
-  the piece landed on.
+- **grades on the board, instantly.** after every move (yours and the engine's) a badge appears on the top-right of
+  the square the piece landed on. the position is graded while it's being thought about, by two background
+  graders, so the grade is ready the moment the move lands. if a move comes faster than that, a quick first grade
+  shows within about a tenth of a second and sharpens as the deeper search finishes.
+- **one-grade mode.** instead of a strength, the engine can play only one kind of move: brilliants only, tricky only,
+  blunders only, or any of the ten grades. it grades all its moves each turn and plays that grade when one exists,
+  otherwise the nearest it can find (for blunders only, the worst move on the board).
 - **show every move.** a switch that grades every legal move in the position, lists them under all 12 grades with
   the definition of each, puts grade badges on the target squares of whatever piece you pick, and draws arrows for a
   whole grade when you click it. works on any position in the game, not just the current one.

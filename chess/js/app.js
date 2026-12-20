@@ -69,6 +69,7 @@
         self.alive = true;
         var d = e.data, p = self.pending[d.id];
         if (!p) return;
+        if (d.partial) { if (p.onPartial) p.onPartial(d.result); return; }
         delete self.pending[d.id];
         if (d.ok) p.resolve(d.result); else p.reject(new Error(d.error));
       };
@@ -96,19 +97,19 @@
     return new Promise(function (res, rej) {
       setTimeout(function () {
         try {
-          if (msg.cmd === 'think') res(fb.think(msg.startFen, msg.moves, msg.elo));
+          if (msg.cmd === 'think') res(fb.think(msg.startFen, msg.moves, msg.elo, msg.style, Math.min(msg.styleMs || 900, 900)));
           else res(fb.analyze(msg.startFen, msg.moves, Math.min(msg.timeMs, 900), msg.lastMove));
         } catch (e) { rej(e); }
       }, 30);
     });
   };
-  Runner.prototype.run = function (msg) {
+  Runner.prototype.run = function (msg, onPartial) {
     var self = this;
     if (!this.w) return this.runFallback(msg);
     return new Promise(function (resolve, reject) {
       var id = ++self.seq;
       msg.id = id;
-      self.pending[id] = { resolve: resolve, reject: reject, msg: msg };
+      self.pending[id] = { resolve: resolve, reject: reject, msg: msg, onPartial: onPartial };
       self.w.postMessage(msg);
     });
   };
@@ -120,7 +121,11 @@
   Runner.prototype.busy = function () { return Object.keys(this.pending).length > 0; };
 
   var engine = new Runner('engine');
-  var grader = new Runner('grader');
+  // two graders when the machine has the cores for it: one keeps up with the game, one pre-grades
+  var graders = [new Runner('grader 1')];
+  if ((navigator.hardwareConcurrency || 2) >= 4) graders.push(new Runner('grader 2'));
+  var inflight = {};
+  function killGraders() { inflight = {}; graders.forEach(function (g) { g.kill(); }); }
 
   // ---------- game helpers ----------
   function uciList(n) { return S.game.moves.slice(0, n === undefined ? S.game.moves.length : n).map(function (m) { return m.uci; }); }
@@ -148,15 +153,23 @@
   function pct(x) { return Math.round(x * 100) + '%'; }
   function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
   function engineName() { return 'gk engine'; }
+  var STYLE_NAME = {
+    brilliant: 'brilliants only', great: 'great moves only', tricky: 'tricky moves only', best: 'best moves only',
+    excellent: 'excellent moves only', good: 'good moves only', inaccuracy: 'inaccuracies only',
+    mistake: 'mistakes only', miss: 'misses only', blunder: 'blunders only'
+  };
+  var STYLES = ['brilliant', 'great', 'tricky', 'best', 'excellent', 'good', 'inaccuracy', 'mistake', 'miss', 'blunder'];
+  // what to show for the engine's setting: its elo, or the one grade it plays
+  function engineSetting(g) { return g.style ? STYLE_NAME[g.style] : String(g.elo); }
   function colorName(c) { return c === 'w' ? 'white' : 'black'; }
 
   // ---------- new game / restore ----------
   function newGame(opts) {
-    engine.kill(); grader.kill();
+    engine.kill(); killGraders();
     var player = opts.color === 'r' ? (Math.random() < 0.5 ? 'w' : 'b') : opts.color;
     S.game = {
       id: 'g' + Date.now().toString(36) + Math.floor(Math.random() * 1e4).toString(36),
-      startFen: C.START_FEN, player: player, elo: opts.elo, depth: opts.depth,
+      startFen: C.START_FEN, player: player, elo: opts.elo, depth: opts.depth, style: opts.style || null,
       startedAt: new Date().toISOString(), endedAt: null, result: '*', reason: '', hints: 0, moves: []
     };
     S.live = C.buildPos(S.game.startFen, []);
@@ -197,6 +210,8 @@
     S.game.moves.push({ uci: C.moveUci(m), san: san, color: color, by: by, cls: null });
     S.animate = dragged || reduceMotion.matches ? null : { uci: C.moveUci(m), ply: S.game.moves.length };
     S.view = S.game.moves.length;
+    // the position was usually graded while it was being thought about, so the grade is ready now
+    if (haveAnalysis(S.view - 1)) { grade(S.view - 1); S.popPly = S.view; }
     S.selected = -1; S.hint = null; S.preview = null; S.pinned = null; S.catFilter = null;
     checkEnd();
     save(); render(); pump();
@@ -226,11 +241,14 @@
     if (!S.game || isOver() || playersTurn()) return;
     S.thinking = true; S.engineError = null; render();
     var token = ++engineToken, t0 = performance.now();
-    engine.run({ cmd: 'think', startFen: S.game.startFen, moves: uciList(), elo: S.game.elo }).then(function (r) {
+    var ply = S.game.moves.length, key = prefixKey(ply);
+    engine.run({ cmd: 'think', startFen: S.game.startFen, moves: uciList(), elo: S.game.elo, style: S.game.style || null, styleMs: S.game.depth || 1500 }).then(function (r) {
       var wait = Math.max(0, 420 - (performance.now() - t0));
       setTimeout(function () {
         if (token !== engineToken) return;
         S.thinking = false;
+        // in a style mode the engine graded every move to choose one, so its own move's grade comes with it
+        if (r && r.analysis && key === prefixKey(ply)) S.analyses[ply] = { key: key, data: r.analysis, final: true };
         if (!r || !r.uci || !applyMove(r.uci, 'engine')) { S.engineError = 'it came back without a legal move'; render(); }
       }, wait);
     }).catch(function (err) {
@@ -262,35 +280,52 @@
   }
 
   // ---------- grading (analysis queue) ----------
-  var anaBusy = false;
+  function needsWork(ply) {
+    var a = S.analyses[ply], k = prefixKey(ply);
+    return !(a && a.key === k && a.final) && !inflight[k];
+  }
   function nextPly() {
-    // the position on screen first when someone is waiting on it (every move, hint),
-    // then the move just played (so its badge lands fast), then the rest in order
-    var n = S.game.moves.length;
-    if ((S.every || S.hint === S.view) && !haveAnalysis(S.view)) return S.view;
-    if (n && !haveAnalysis(n - 1)) return n - 1;
-    if (!haveAnalysis(S.view)) return S.view;
-    for (var i = 0; i <= n; i++) if (!haveAnalysis(i)) return i;
+    // order: the position on screen when someone is looking at every move or a hint, the move just played,
+    // the live position (pre-graded while it's being thought about, so the next move's grade is instant),
+    // then anything older that still has no final grade
+    var n = S.game.moves.length, mv = S.game.moves;
+    var moveNeeds = function (i) { return (!mv[i].cls || mv[i].cls.provisional) && needsWork(i); };
+    if ((S.every || S.hint === S.view) && needsWork(S.view)) return S.view;
+    if (n && moveNeeds(n - 1)) return n - 1;
+    if (!isOver() && needsWork(n)) return n;
+    for (var i = 0; i < n; i++) if (moveNeeds(i)) return i;
     return -1;
   }
   function pump() {
-    if (anaBusy || !S.game || S.anaError) return;
-    var ply = nextPly();
-    if (ply < 0) return;
-    anaBusy = true;
+    if (!S.game || S.anaError) return;
+    graders.forEach(function (g) {
+      if (g.busy()) return;
+      var ply = nextPly();
+      if (ply >= 0) startJob(g, ply);
+    });
+  }
+  function startJob(g, ply) {
     var key = prefixKey(ply), moves = uciList(ply);
-    grader.run({ cmd: 'analyze', startFen: S.game.startFen, moves: moves, timeMs: S.game.depth || 1500, lastMove: moves[moves.length - 1] || null })
-      .then(function (res) {
-        anaBusy = false;
-        if (S.game && key === prefixKey(ply)) {
-          S.analyses[ply] = { key: key, data: res };
-          if (ply < S.game.moves.length) { grade(ply); if (ply === S.view - 1) S.popPly = S.view; }
-          save(); render();
-        }
-        pump();
-      })
+    inflight[key] = true;
+    var land = function (data, final) {
+      if (!S.game || key !== prefixKey(ply)) return;
+      var cur = S.analyses[ply];
+      // never replace a finished grading (it may be the one the engine used to choose its move)
+      if (cur && cur.key === key && cur.final) return;
+      S.analyses[ply] = { key: key, data: data, final: final };
+      if (ply < S.game.moves.length) {
+        var had = !!S.game.moves[ply].cls;
+        grade(ply);
+        if (!had && ply === S.view - 1) S.popPly = S.view;
+        save();
+      }
+      render();
+    };
+    g.run({ cmd: 'analyze', startFen: S.game.startFen, moves: moves, timeMs: S.game.depth || 1500, lastMove: moves[moves.length - 1] || null },
+      function (partial) { land(partial, false); })
+      .then(function (res) { delete inflight[key]; land(res, true); pump(); })
       .catch(function (err) {
-        anaBusy = false;
+        delete inflight[key];
         if (err && err.stale) { pump(); return; }
         S.anaError = err && err.message || 'unknown error';
         render();
@@ -310,7 +345,7 @@
       cp: e.cp, mate: e.mate, cpW: e.cp * sign, mateW: e.mate * sign,
       sac: e.sac, trap: e.trap,
       best: { uci: best.uci, san: best.san, cp: best.cp, mate: best.mate },
-      depth: a.depth
+      depth: a.depth, provisional: !S.analyses[i].final
     };
   }
 
@@ -586,7 +621,7 @@
     var label = function (c) {
       var mine = c === S.game.player;
       var h = mine ? 'you <span class="elo-small">' + colorName(c) + '</span>'
-        : engineName() + ' <span class="elo-small">' + S.game.elo + '</span>';
+        : engineName() + ' <span class="elo-small">' + engineSetting(S.game) + '</span>';
       if (!mine && S.thinking) h += ' <span class="thinking">thinking</span>';
       return h;
     };
@@ -704,7 +739,8 @@
     var cl = C.classifyAll(a), groups = {};
     ORDER.forEach(function (k) { groups[k] = []; });
     a.moves.forEach(function (m) { if (cl[m.uci]) groups[cl[m.uci].cat].push(m); });
-    head.innerHTML = '<strong>' + who + ' to move</strong> · ' + a.moves.length + ' legal move' + (a.moves.length === 1 ? '' : 's') + ' · searched ' + a.depth + ' ply deep' + (S.view !== S.game.moves.length ? ' · move ' + Math.ceil(S.view / 2 || 1) : '');
+    var quick = S.analyses[S.view] && !S.analyses[S.view].final;
+    head.innerHTML = '<strong>' + who + ' to move</strong> · ' + (quick ? 'quick look, refining · ' : '') + a.moves.length + ' legal move' + (a.moves.length === 1 ? '' : 's') + ' · searched ' + a.depth + ' ply deep' + (S.view !== S.game.moves.length ? ' · move ' + Math.ceil(S.view / 2 || 1) : '');
     cats.innerHTML = ORDER.map(function (k) {
       var g = groups[k], col = 'var(--c-' + k + ')';
       return '<li class="cat' + (g.length ? '' : ' empty') + '">' +
@@ -719,7 +755,7 @@
   }
 
   $('#every').addEventListener('click', function (e) {
-    if (e.target.closest('#ana-retry')) { S.anaError = null; grader.kill(); pump(); render(); return; }
+    if (e.target.closest('#ana-retry')) { S.anaError = null; killGraders(); pump(); render(); return; }
     var h = e.target.closest('.cat-head');
     if (h) { S.catFilter = S.catFilter === h.dataset.cat ? null : h.dataset.cat; render(); return; }
     var c = e.target.closest('.mchip');
@@ -812,7 +848,7 @@
       var w = resultWords(g);
       t = '<strong>' + w.title + '</strong> by ' + g.reason + '.';
     } else if (S.engineError) t = 'the engine hit a problem: ' + esc(S.engineError) + '.';
-    else if (S.thinking) t = engineName() + ' (' + g.elo + ') is thinking.';
+    else if (S.thinking) t = engineName() + ' (' + engineSetting(g) + ') is thinking.';
     else if (playersTurn()) t = '<strong>your move</strong>' + (S.live.inCheck() ? ', you\'re in check.' : '.');
     else t = 'waiting for the engine.';
     if (!atLive()) t += ' you\'re looking at move ' + Math.ceil(S.view / 2 || 0) + (S.view ? (S.view % 2 ? ' (white)' : ' (black)') : ', the start') + '.';
@@ -839,7 +875,7 @@
     var b = e.target.closest('[data-act]'); if (!b) return;
     if (b.dataset.act === 'review') selectTab('review');
     if (b.dataset.act === 'export') openExport();
-    if (b.dataset.act === 'rematch') newGame({ elo: S.game.elo, color: S.game.player, depth: S.game.depth });
+    if (b.dataset.act === 'rematch') newGame({ elo: S.game.elo, color: S.game.player, depth: S.game.depth, style: S.game.style });
   });
 
   function renderControls() {
@@ -967,9 +1003,34 @@
     var c = e.target.closest('.chip'); if (c) setElo(+c.dataset.elo);
   });
 
+  // engine style options: one per grade, built here so they carry the same badges as the board
+  var stylesEl = $('#styles');
+  STYLES.forEach(function (k) {
+    var l = document.createElement('label');
+    l.className = 'style-opt';
+    l.innerHTML = '<input type="radio" name="style" value="' + k + '"><span>' + badge(k) + STYLE_NAME[k] + '</span>';
+    stylesEl.appendChild(l);
+  });
+  function syncStyle() {
+    var v = document.querySelector('input[name="style"]:checked').value;
+    $('#strength-field').classList.toggle('off', !!v);
+    $('#strength-field').disabled = !!v;
+    var h = 'a normal game: the engine plays as well as the strength dial says.';
+    if (v) {
+      h = 'it grades every move it has and plays a ' + v + ' whenever there is one. when there isn\'t, it plays the closest grade it can find. the strength dial doesn\'t apply.';
+      if (v === 'brilliant') h += ' brilliants need a real sacrifice that works, so most turns it falls back to great or best moves: expect a strong engine that jumps on every sacrifice it can find.';
+      if (v === 'tricky' || v === 'great') h += ' these are rare, so a lot of turns fall back to the best move.';
+      if (v === 'blunder' || v === 'mistake' || v === 'miss') h += ' a good one to practise punishing errors against.';
+    }
+    $('#style-help').textContent = h;
+  }
+  stylesEl.addEventListener('change', syncStyle);
+
   function openNew() {
     var st = S.settings;
     setElo(st.elo);
+    document.querySelectorAll('input[name="style"]').forEach(function (r) { r.checked = r.value === (st.style || ''); });
+    syncStyle();
     document.querySelectorAll('input[name="color"]').forEach(function (r) { r.checked = r.value === st.color; });
     document.querySelectorAll('input[name="depth"]').forEach(function (r) { r.checked = +r.value === +st.depth; });
     $('#new-cancel').hidden = !S.game;
@@ -980,9 +1041,10 @@
     var color = document.querySelector('input[name="color"]:checked').value;
     var depth = +document.querySelector('input[name="depth"]:checked').value;
     var elo = +dlgNew.dataset.elo;
-    S.settings = { elo: elo, color: color, depth: depth, every: S.every };
+    var style = document.querySelector('input[name="style"]:checked').value || null;
+    S.settings = { elo: elo, color: color, depth: depth, every: S.every, style: style };
     store('gkchess-settings', S.settings);
-    newGame({ elo: elo, color: color, depth: depth });
+    newGame({ elo: elo, color: color, depth: depth, style: style });
   });
   dlgNew.addEventListener('cancel', function (e) { if (!S.game) e.preventDefault(); });
   $('#btn-new').onclick = openNew;
@@ -991,7 +1053,7 @@
   function pad(n) { return n < 10 ? '0' + n : '' + n; }
   function pgnDate(iso) { var d = new Date(iso); return d.getFullYear() + '.' + pad(d.getMonth() + 1) + '.' + pad(d.getDate()); }
   function names(g) {
-    var e = engineName() + ' (' + g.elo + ')';
+    var e = engineName() + ' (' + engineSetting(g) + ')';
     return { white: g.player === 'w' ? 'you' : e, black: g.player === 'b' ? 'you' : e };
   }
   function pgnEval(c) {
@@ -1004,7 +1066,8 @@
       ['Event', 'gk chess'], ['Site', 'local'], ['Date', pgnDate(g.startedAt)], ['Round', '-'],
       ['White', nm.white], ['Black', nm.black], ['Result', g.result]
     ];
-    if (g.player === 'w') tags.push(['BlackElo', String(g.elo)]); else tags.push(['WhiteElo', String(g.elo)]);
+    if (g.style) tags.push(['EngineStyle', STYLE_NAME[g.style]]);
+    else if (g.player === 'w') tags.push(['BlackElo', String(g.elo)]); else tags.push(['WhiteElo', String(g.elo)]);
     tags.push(['Termination', g.reason || 'unterminated']);
     tags.push(['Annotator', 'gk engine grader']);
     if (s.w.acc !== null) tags.push(['WhiteAccuracy', s.w.acc.toFixed(1)]);
@@ -1043,7 +1106,7 @@
       exportedAt: new Date().toISOString(),
       game: {
         id: g.id, startedAt: g.startedAt, endedAt: g.endedAt, result: g.result, termination: g.reason,
-        you: colorName(g.player), engine: { name: engineName(), elo: g.elo }, gradingMs: g.depth, hintsUsed: g.hints || 0,
+        you: colorName(g.player), engine: { name: engineName(), elo: g.style ? null : g.elo, style: g.style ? STYLE_NAME[g.style] : null }, gradingMs: g.depth, hintsUsed: g.hints || 0,
         startFen: g.startFen
       },
       summary: {
@@ -1145,7 +1208,7 @@
       h.map(function (g, i) {
         var s = summary(g), o = outcome(g);
         return '<tr><td>' + new Date(g.startedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' + new Date(g.startedAt).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) + '</td>' +
-          '<td>' + colorName(g.player) + '</td><td class="mono">' + g.elo + '</td>' +
+          '<td>' + colorName(g.player) + '</td><td class="mono">' + esc(engineSetting(g)) + '</td>' +
           '<td class="' + o + '">' + (o === 'win' ? 'win' : o === 'loss' ? 'loss' : 'draw') + ' <span class="mono">' + g.result + '</span></td>' +
           '<td class="mono">' + Math.ceil(g.moves.length / 2) + '</td>' +
           '<td class="mono">' + (s[g.player].acc === null ? '..' : s[g.player].acc.toFixed(1)) + '</td>' +
@@ -1159,7 +1222,7 @@
     if (o) {
       var g = h[+o.dataset.open];
       if (S.thinking) engine.kill();
-      engineToken++; grader.kill();
+      engineToken++; killGraders();
       S.game = JSON.parse(JSON.stringify(g));
       S.live = C.buildPos(S.game.startFen, uciList());
       S.analyses = []; S.view = S.game.moves.length; S.flipped = S.game.player === 'b';
@@ -1171,10 +1234,10 @@
   function csvCell(v) { v = v === null || v === undefined ? '' : String(v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }
   $('#history-csv').onclick = function () {
     var h = load('gkchess-history', []);
-    var rows = [['date', 'you_played', 'engine_elo', 'result', 'outcome', 'termination', 'moves', 'your_accuracy', 'engine_accuracy', 'brilliant', 'great', 'tricky', 'blunders', 'pgn']];
+    var rows = [['date', 'you_played', 'engine_elo', 'engine_style', 'result', 'outcome', 'termination', 'moves', 'your_accuracy', 'engine_accuracy', 'brilliant', 'great', 'tricky', 'blunders', 'pgn']];
     h.forEach(function (g) {
       var s = summary(g), you = g.player, eng = you === 'w' ? 'b' : 'w';
-      rows.push([g.startedAt, colorName(you), g.elo, g.result, outcome(g), g.reason, Math.ceil(g.moves.length / 2),
+      rows.push([g.startedAt, colorName(you), g.style ? '' : g.elo, g.style ? STYLE_NAME[g.style] : '', g.result, outcome(g), g.reason, Math.ceil(g.moves.length / 2),
         s[you].acc === null ? '' : s[you].acc.toFixed(1), s[eng].acc === null ? '' : s[eng].acc.toFixed(1),
         s[you].cats.brilliant, s[you].cats.great, s[you].cats.tricky, s[you].cats.blunder, pgnOf(g)]);
     });

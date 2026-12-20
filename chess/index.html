@@ -105,6 +105,14 @@
       <h2 class="dlg-title" id="new-title">new game</h2>
 
       <fieldset class="field">
+        <legend>engine plays</legend>
+        <div class="styles" id="styles" role="radiogroup" aria-label="engine plays">
+          <label class="style-opt"><input type="radio" name="style" value="" checked><span>by strength</span></label>
+        </div>
+        <p class="help" id="style-help">a normal game: the engine plays as well as the strength dial says.</p>
+      </fieldset>
+
+      <fieldset class="field" id="strength-field">
         <legend>engine strength</legend>
         <div class="elo">
           <output class="elo-num" id="elo-out" for="elo-range">1200</output>
@@ -143,7 +151,7 @@
           <label><input type="radio" name="depth" value="1500" checked><span>normal</span></label>
           <label><input type="radio" name="depth" value="3000"><span>deep</span></label>
         </div>
-        <p class="help">how long the grader looks at each position. deeper is more accurate and a bit slower to fill in.</p>
+        <p class="help">how long the grader looks at each position. grades show up the moment a move is played either way; deeper just makes them sharper.</p>
       </fieldset>
 
       <div class="dlg-actions">
