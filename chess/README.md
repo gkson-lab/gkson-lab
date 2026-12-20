@@ -1,0 +1,35 @@
+# gk chess
+
+play chess against **gk engine**, a chess engine written from scratch for this page, and get every move graded the
+way review tools do: brilliant, great, tricky, best, excellent, good, book, forced, inaccuracy, mistake, miss, blunder.
+
+everything runs on your machine. no server, no network, no account.
+
+## run it
+
+open `chess/index.html` in a browser. that's it. (serving the folder with any static server works too.)
+
+## what's in it
+
+- **the engine** (`js/core.js`): 0x88 move generator (perft-verified), PeSTO evaluation with pawn structure, alpha-beta
+  with a transposition table, null-move pruning, late-move reductions, killers, history and quiescence search.
+- **strength dial 0 to 10000.** below 2000 it plays like a person: shallow search, noise, the odd careless move.
+  from 2000 it plays properly, deeper as the number goes up, and above about 2600 it's at full strength and extra
+  points buy more thinking time per move (up to about 6 seconds at 10000). the number is a dial, not a fide rating:
+  a javascript engine in a browser tab is strong, but nothing plays at a real 10000.
+- **grades on the board.** after every move (yours and the engine's) a badge appears on the top-right of the square
+  the piece landed on.
+- **show every move.** a switch that grades every legal move in the position, lists them under all 12 grades with
+  the definition of each, puts grade badges on the target squares of whatever piece you pick, and draws arrows for a
+  whole grade when you click it. works on any position in the game, not just the current one.
+- **review.** accuracy for both sides, grade counts, a win-chance graph, and a best-move arrow on any move you step back to.
+- **export.** pgn with grades and evals as comments (standard `$` nags and `[%eval]`), the full review as json, a
+  markdown report, or copy the pgn. finished games are kept in **past games**, exportable as csv or json.
+
+the exact grading rules are in [DESIGN.md](DESIGN.md#5-grading-rules-the-data-behind-every-badge).
+
+## credits
+
+- pieces: "cburnett" set by Colin M.L. Burnett, GPLv2+ (via lichess). see `pieces/LICENSE.md`.
+- fonts: instrument serif and recursive, SIL open font license (`fonts/`).
+- evaluation tables: PeSTO by Ronald Friederich.

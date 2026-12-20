@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>gk chess</title>
+  <meta name="description" content="play chess against gk engine, from 0 to 10000 elo, with every move graded as you play. runs fully on your machine.">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0b0b0d">
+  <link rel="icon" href="pieces/wN.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/chess.css">
+  <script src="js/core.js" defer></script>
+  <script src="js/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#board">skip to the board</a>
+
+  <header class="top">
+    <h1 class="mark">gk chess</h1>
+    <p class="status" id="status" role="status" aria-live="polite">setting up</p>
+    <nav class="top-actions" aria-label="game">
+      <button class="btn" id="btn-new" type="button">new game</button>
+      <button class="btn btn-quiet" id="btn-history" type="button">past games</button>
+    </nav>
+  </header>
+
+  <main class="stage" id="main">
+    <section class="play" aria-label="board">
+      <div class="player player-top" id="player-top">
+        <span class="who" id="name-top">gk engine</span>
+        <span class="taken" id="taken-top" aria-label="pieces taken"></span>
+      </div>
+
+      <div class="board-row">
+        <div class="evalbar" id="evalbar" role="img" aria-label="evaluation">
+          <div class="evalbar-fill" id="evalbar-fill"></div>
+          <span class="evalbar-num" id="evalbar-num">0.0</span>
+        </div>
+        <div class="board-wrap">
+          <div class="board" id="board" role="grid" aria-label="chess board" tabindex="-1"></div>
+          <svg class="arrows" id="arrows" viewBox="0 0 800 800" aria-hidden="true"></svg>
+          <div class="promo" id="promo" hidden role="dialog" aria-label="promote to"></div>
+          <img class="drag-ghost" id="ghost" alt="" hidden>
+        </div>
+      </div>
+
+      <div class="player player-bottom" id="player-bottom">
+        <span class="who" id="name-bottom">you</span>
+        <span class="taken" id="taken-bottom" aria-label="pieces taken"></span>
+      </div>
+
+      <div class="nav" aria-label="move navigation">
+        <button class="btn btn-icon" id="nav-first" type="button" aria-label="first move"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 6v12M17 6l-7 6 7 6"/></svg></button>
+        <button class="btn btn-icon" id="nav-prev" type="button" aria-label="previous move"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-7 6 7 6"/></svg></button>
+        <button class="btn btn-icon" id="nav-next" type="button" aria-label="next move"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l7 6-7 6"/></svg></button>
+        <button class="btn btn-icon" id="nav-last" type="button" aria-label="latest move"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17 6v12M7 6l7 6-7 6"/></svg></button>
+        <span class="nav-gap"></span>
+        <button class="btn btn-quiet" id="btn-hint" type="button">hint</button>
+        <button class="btn btn-quiet" id="btn-undo" type="button">take back</button>
+        <button class="btn btn-quiet" id="btn-flip" type="button">flip</button>
+        <button class="btn btn-quiet btn-danger" id="btn-resign" type="button">resign</button>
+      </div>
+    </section>
+
+    <aside class="side" aria-label="moves and review">
+      <div class="switch-row">
+        <label class="switch" for="sw-every">
+          <input type="checkbox" id="sw-every" role="switch">
+          <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+          <span class="switch-text">
+            <span class="switch-title">show every move</span>
+            <span class="switch-sub">grade all legal moves in this position</span>
+          </span>
+        </label>
+      </div>
+
+      <section class="every" id="every" hidden aria-label="every move, graded" aria-busy="false">
+        <p class="every-head" id="every-head"></p>
+        <ol class="cats" id="cats"></ol>
+      </section>
+
+      <div class="tabs" role="tablist" aria-label="panel">
+        <button class="tab" role="tab" id="tab-moves" aria-selected="true" aria-controls="pane-moves" type="button">moves</button>
+        <button class="tab" role="tab" id="tab-review" aria-selected="false" aria-controls="pane-review" type="button">review</button>
+        <span class="tabs-gap"></span>
+        <button class="btn btn-quiet" id="btn-export" type="button">export</button>
+      </div>
+
+      <section class="pane" id="pane-moves" role="tabpanel" aria-labelledby="tab-moves">
+        <div class="result" id="result" hidden></div>
+        <p class="explain" id="explain" aria-live="polite"></p>
+        <ol class="movelist" id="movelist" aria-label="move list"></ol>
+        <p class="empty" id="moves-empty">no moves yet. white starts.</p>
+      </section>
+
+      <section class="pane" id="pane-review" role="tabpanel" aria-labelledby="tab-review" hidden>
+        <div class="review" id="review"></div>
+      </section>
+    </aside>
+  </main>
+
+  <!-- new game -->
+  <dialog class="dlg" id="dlg-new" aria-labelledby="new-title">
+    <form method="dialog" class="dlg-body" id="form-new">
+      <h2 class="dlg-title" id="new-title">new game</h2>
+
+      <fieldset class="field">
+        <legend>engine strength</legend>
+        <div class="elo">
+          <output class="elo-num" id="elo-out" for="elo-range">1200</output>
+          <span class="elo-tag" id="elo-tag">club player</span>
+        </div>
+        <input type="range" id="elo-range" min="0" max="1000" step="1" value="280" aria-describedby="elo-help">
+        <div class="elo-scale" aria-hidden="true"><span style="left:0">0</span><span style="left:23.3%">1000</span><span style="left:46.7%">2000</span><span style="left:70%">3000</span><span style="right:0">10000</span></div>
+        <div class="chips" role="group" aria-label="presets">
+          <button type="button" class="chip" data-elo="0">0</button>
+          <button type="button" class="chip" data-elo="400">400</button>
+          <button type="button" class="chip" data-elo="800">800</button>
+          <button type="button" class="chip" data-elo="1200">1200</button>
+          <button type="button" class="chip" data-elo="1600">1600</button>
+          <button type="button" class="chip" data-elo="2000">2000</button>
+          <button type="button" class="chip" data-elo="2500">2500</button>
+          <button type="button" class="chip" data-elo="3000">3000</button>
+          <button type="button" class="chip" data-elo="10000">10000</button>
+        </div>
+        <label class="elo-exact">exact <input type="number" id="elo-num" min="0" max="10000" step="10" value="1200" inputmode="numeric"></label>
+        <p class="help" id="elo-help">low numbers play like a person who's learning: shallow, noisy, sometimes careless. from about 2600 up it plays at full strength and the number buys it more thinking time per move. it's a dial, not a fide rating.</p>
+      </fieldset>
+
+      <fieldset class="field">
+        <legend>you play</legend>
+        <div class="seg" role="radiogroup">
+          <label><input type="radio" name="color" value="w" checked><span>white</span></label>
+          <label><input type="radio" name="color" value="b"><span>black</span></label>
+          <label><input type="radio" name="color" value="r"><span>random</span></label>
+        </div>
+      </fieldset>
+
+      <fieldset class="field">
+        <legend>grading depth</legend>
+        <div class="seg" role="radiogroup">
+          <label><input type="radio" name="depth" value="700"><span>quick</span></label>
+          <label><input type="radio" name="depth" value="1500" checked><span>normal</span></label>
+          <label><input type="radio" name="depth" value="3000"><span>deep</span></label>
+        </div>
+        <p class="help">how long the grader looks at each position. deeper is more accurate and a bit slower to fill in.</p>
+      </fieldset>
+
+      <div class="dlg-actions">
+        <button class="btn btn-quiet" value="cancel" type="submit" id="new-cancel">cancel</button>
+        <button class="btn btn-solid" value="start" type="submit" autofocus>start</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- export -->
+  <dialog class="dlg" id="dlg-export" aria-labelledby="export-title">
+    <div class="dlg-body">
+      <h2 class="dlg-title" id="export-title">export this game</h2>
+      <p class="help">everything is made right here, nothing is uploaded.</p>
+      <div class="export-grid">
+        <button class="btn" type="button" data-export="pgn">pgn with grades</button>
+        <button class="btn" type="button" data-export="json">full review (json)</button>
+        <button class="btn" type="button" data-export="md">review report (markdown)</button>
+        <button class="btn" type="button" data-export="copy">copy pgn</button>
+      </div>
+      <p class="note" id="export-note" aria-live="polite"></p>
+      <label class="pgn-label" for="pgn-out">pgn</label>
+      <textarea class="pgn" id="pgn-out" rows="9" readonly spellcheck="false"></textarea>
+      <div class="dlg-actions">
+        <button class="btn btn-quiet" type="button" data-close>close</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- history -->
+  <dialog class="dlg dlg-wide" id="dlg-history" aria-labelledby="history-title">
+    <div class="dlg-body">
+      <h2 class="dlg-title" id="history-title">past games</h2>
+      <div class="history" id="history"></div>
+      <div class="dlg-actions">
+        <button class="btn btn-quiet btn-danger" type="button" id="history-clear">clear all</button>
+        <span class="tabs-gap"></span>
+        <button class="btn" type="button" id="history-csv">results (csv)</button>
+        <button class="btn" type="button" id="history-json">everything (json)</button>
+        <button class="btn btn-quiet" type="button" data-close>close</button>
+      </div>
+    </div>
+  </dialog>
+</body>
+</html>

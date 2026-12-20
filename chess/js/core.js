@@ -1,0 +1,1242 @@
+/* gk chess core: rules, the engine, move analysis and move classification.
+   one function so the same source runs on the page and inside workers made from a blob
+   (that keeps everything working when the page is opened straight from disk). */
+function GKChessCore(asWorker) {
+  'use strict';
+
+  // ---------- pieces & board (0x88) ----------
+  var PAWN = 1, KNIGHT = 2, BISHOP = 3, ROOK = 4, QUEEN = 5, KING = 6;
+  var WHITE = 0, BLACK = 1;
+  var INF = 32000, MATE = 30000, MATE_BOUND = 29000;
+  var MAXPLY = 96;
+
+  var F_CAP = 1, F_EP = 2, F_CASTLE = 4, F_DOUBLE = 8, F_PROMO = 16;
+
+  var KN = [33, 31, 18, 14, -33, -31, -18, -14];
+  var BI = [17, 15, -17, -15];
+  var RO = [16, -16, 1, -1];
+  var KI = [17, 15, -17, -15, 16, -16, 1, -1];
+
+  var VAL = [0, 100, 320, 330, 500, 950, 20000];
+  var SEEV = [0, 100, 320, 330, 500, 950, 5000];
+
+  function sqName(sq) { return 'abcdefgh'[sq & 7] + ((sq >> 4) + 1); }
+  function nameSq(s) { return (s.charCodeAt(0) - 97) + (s.charCodeAt(1) - 49) * 16; }
+  function to64(sq) { return (sq >> 4) * 8 + (sq & 7); }
+
+  // ---------- zobrist ----------
+  var seed = 0x9e3779b9 | 0;
+  function rnd() { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return seed | 0; }
+  var Z1 = new Int32Array(16 * 128), Z2 = new Int32Array(16 * 128);
+  for (var zi = 0; zi < 16 * 128; zi++) { Z1[zi] = rnd(); Z2[zi] = rnd(); }
+  var ZS1 = rnd(), ZS2 = rnd();
+  var ZC1 = new Int32Array(16), ZC2 = new Int32Array(16);
+  for (zi = 0; zi < 16; zi++) { ZC1[zi] = rnd(); ZC2[zi] = rnd(); }
+  var ZE1 = new Int32Array(8), ZE2 = new Int32Array(8);
+  for (zi = 0; zi < 8; zi++) { ZE1[zi] = rnd(); ZE2[zi] = rnd(); }
+
+  var CASTLE_MASK = new Int32Array(128);
+  for (zi = 0; zi < 128; zi++) CASTLE_MASK[zi] = 15;
+  CASTLE_MASK[4] = 15 & ~3; CASTLE_MASK[7] = 15 & ~1; CASTLE_MASK[0] = 15 & ~2;
+  CASTLE_MASK[116] = 15 & ~12; CASTLE_MASK[119] = 15 & ~4; CASTLE_MASK[112] = 15 & ~8;
+
+  // ---------- PeSTO tables (a8 first, white's point of view) ----------
+  var MG_VAL = [0, 82, 337, 365, 477, 1025, 0];
+  var EG_VAL = [0, 94, 281, 297, 512, 936, 0];
+  var PHASE_INC = [0, 0, 1, 1, 2, 4, 0];
+  var PST_MG = [null,
+    [0,0,0,0,0,0,0,0,98,134,61,95,68,126,34,-11,-6,7,26,31,65,56,25,-20,-14,13,6,21,23,12,17,-23,-27,-2,-5,12,17,6,10,-25,-26,-4,-4,-10,3,3,33,-12,-35,-1,-20,-23,-15,24,38,-22,0,0,0,0,0,0,0,0],
+    [-167,-89,-34,-49,61,-97,-15,-107,-73,-41,72,36,23,62,7,-17,-47,60,37,65,84,129,73,44,-9,17,19,53,37,69,18,22,-13,4,16,13,28,19,21,-8,-23,-9,12,10,19,17,25,-16,-29,-53,-12,-3,-1,18,-14,-19,-105,-21,-58,-33,-17,-28,-19,-23],
+    [-29,4,-82,-37,-25,-42,7,-8,-26,16,-18,-13,30,59,18,-47,-16,37,43,40,35,50,37,-2,-4,5,19,50,37,37,7,-2,-6,13,13,26,34,12,10,4,0,15,15,15,14,27,18,10,4,15,16,0,7,21,33,1,-33,-3,-14,-21,-13,-12,-39,-21],
+    [32,42,32,51,63,9,31,43,27,32,58,62,80,67,26,44,-5,19,26,36,17,45,61,16,-24,-11,7,26,24,35,-8,-20,-36,-26,-12,-1,9,-7,6,-23,-45,-25,-16,-17,3,0,-5,-33,-44,-16,-20,-9,-1,11,-6,-71,-19,-13,1,17,16,7,-37,-26],
+    [-28,0,29,12,59,44,43,45,-24,-39,-5,1,-16,57,28,54,-13,-17,7,8,29,56,47,57,-27,-27,-16,-16,-1,17,-2,1,-9,-26,-9,-10,-2,-4,3,-3,-14,2,-11,-2,-5,2,14,5,-35,-8,11,2,8,15,-3,1,-1,-18,-9,10,-15,-25,-31,-50],
+    [-65,23,16,-15,-56,-34,2,13,29,-1,-20,-7,-8,-4,-38,-29,-9,24,2,-16,-20,6,22,-22,-17,-20,-12,-27,-30,-25,-14,-36,-49,-1,-27,-39,-46,-44,-33,-51,-14,-14,-22,-46,-44,-30,-15,-27,1,7,-8,-64,-43,-16,9,8,-15,36,12,-54,8,-28,24,14]
+  ];
+  var PST_EG = [null,
+    [0,0,0,0,0,0,0,0,178,173,158,134,147,132,165,187,94,100,85,67,56,53,82,84,32,24,13,5,-2,4,17,17,13,9,-3,-7,-7,-8,3,-1,4,7,-6,1,0,-5,-1,-8,13,8,8,10,13,0,2,-7,0,0,0,0,0,0,0,0],
+    [-58,-38,-13,-28,-31,-27,-63,-99,-25,-8,-25,-2,-9,-25,-24,-52,-24,-20,10,9,-1,-9,-19,-41,-17,3,22,22,22,11,8,-18,-18,-6,16,25,16,17,4,-18,-23,-3,-1,15,10,-3,-20,-22,-42,-20,-10,-5,-2,-20,-23,-44,-29,-51,-23,-15,-22,-18,-50,-64],
+    [-14,-21,-11,-8,-7,-9,-17,-24,-8,-4,7,-12,-3,-13,-4,-14,2,-8,0,-1,-2,6,0,4,-3,9,12,9,14,10,3,2,-6,3,13,19,7,10,-3,-9,-12,-3,8,10,13,3,-7,-15,-14,-18,-7,-1,4,-9,-15,-27,-23,-9,-23,-5,-9,-16,-5,-17],
+    [13,10,18,15,12,12,8,5,11,13,13,11,-3,3,8,3,7,7,7,5,4,-3,-5,-3,4,3,13,1,2,1,-1,2,3,5,8,4,-5,-6,-8,-11,-4,0,-5,-1,-7,-12,-8,-16,-6,-6,0,2,-9,-9,-11,-3,-9,2,3,-1,-5,-13,4,-20],
+    [-9,22,22,27,27,19,10,20,-17,20,32,41,58,25,30,0,-20,6,9,49,47,35,19,9,3,22,24,45,57,40,57,36,-18,28,19,47,31,34,39,23,-16,-27,15,6,9,17,10,5,-22,-23,-30,-16,-16,-23,-36,-32,-33,-28,-22,-43,-5,-32,-20,-41],
+    [-74,-35,-18,-18,-11,15,4,-17,-12,17,14,17,17,38,23,11,10,17,23,15,20,45,44,13,-8,22,24,27,26,33,26,3,-18,-4,21,24,27,23,9,-11,-19,-3,11,21,23,16,7,-9,-27,-11,4,13,14,4,-5,-17,-53,-34,-21,-11,-28,-14,-24,-43]
+  ];
+  // per piece code (0..15) x 0x88 square -> mg / eg value, signed for white
+  var EMG = new Int32Array(16 * 128), EEG = new Int32Array(16 * 128);
+  (function () {
+    for (var t = 1; t <= 6; t++) {
+      for (var sq = 0; sq < 128; sq++) {
+        if (sq & 0x88) continue;
+        var r = sq >> 4, f = sq & 7;
+        var wi = (7 - r) * 8 + f, bi = r * 8 + f;
+        EMG[t * 128 + sq] = MG_VAL[t] + PST_MG[t][wi];
+        EEG[t * 128 + sq] = EG_VAL[t] + PST_EG[t][wi];
+        EMG[(t | 8) * 128 + sq] = -(MG_VAL[t] + PST_MG[t][bi]);
+        EEG[(t | 8) * 128 + sq] = -(EG_VAL[t] + PST_EG[t][bi]);
+      }
+    }
+  })();
+  var PASSED_EG = [0, 10, 17, 30, 52, 85, 130, 0];
+  var PASSED_MG = [0, 3, 6, 12, 22, 40, 65, 0];
+
+  // ---------- position ----------
+  function Pos() {
+    this.b = new Int8Array(128);
+    this.side = WHITE; this.castle = 0; this.ep = -1; this.half = 0; this.full = 1;
+    this.king = [4, 116];
+    this.h1 = 0; this.h2 = 0;
+    // undo stacks
+    var N = 1024;
+    this.uMove = new Int32Array(N); this.uCap = new Int8Array(N); this.uCastle = new Int8Array(N);
+    this.uEp = new Int16Array(N); this.uHalf = new Int16Array(N);
+    this.uH1 = new Int32Array(N); this.uH2 = new Int32Array(N);
+    this.hist1 = new Int32Array(N); // hash history for repetition
+    this.sp = 0; // stack pointer (number of moves made from root of game)
+  }
+
+  var START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+  var PCH = '.PNBRQK..pnbrqk';
+
+  Pos.prototype.load = function (fen) {
+    var parts = fen.trim().split(/\s+/);
+    var b = this.b; b.fill(0);
+    var r = 7, f = 0, rows = parts[0];
+    for (var i = 0; i < rows.length; i++) {
+      var c = rows[i];
+      if (c === '/') { r--; f = 0; continue; }
+      if (c >= '1' && c <= '8') { f += +c; continue; }
+      var idx = PCH.indexOf(c);
+      if (idx < 0) throw new Error('bad fen');
+      var sq = r * 16 + f;
+      b[sq] = idx;
+      if (idx === KING) this.king[0] = sq;
+      if (idx === (KING | 8)) this.king[1] = sq;
+      f++;
+    }
+    this.side = parts[1] === 'b' ? BLACK : WHITE;
+    var cs = parts[2] || '-'; this.castle = 0;
+    if (cs.indexOf('K') >= 0) this.castle |= 1;
+    if (cs.indexOf('Q') >= 0) this.castle |= 2;
+    if (cs.indexOf('k') >= 0) this.castle |= 4;
+    if (cs.indexOf('q') >= 0) this.castle |= 8;
+    this.ep = parts[3] && parts[3] !== '-' ? nameSq(parts[3]) : -1;
+    this.half = parseInt(parts[4] || '0', 10) || 0;
+    this.full = parseInt(parts[5] || '1', 10) || 1;
+    this.sp = 0;
+    this.rehash();
+    return this;
+  };
+
+  Pos.prototype.rehash = function () {
+    var h1 = 0, h2 = 0, b = this.b;
+    for (var sq = 0; sq < 128; sq++) {
+      if (sq & 0x88) { sq += 7; continue; }
+      if (b[sq]) { h1 ^= Z1[b[sq] * 128 + sq]; h2 ^= Z2[b[sq] * 128 + sq]; }
+    }
+    if (this.side) { h1 ^= ZS1; h2 ^= ZS2; }
+    h1 ^= ZC1[this.castle]; h2 ^= ZC2[this.castle];
+    if (this.ep >= 0) { h1 ^= ZE1[this.ep & 7]; h2 ^= ZE2[this.ep & 7]; }
+    this.h1 = h1; this.h2 = h2;
+  };
+
+  Pos.prototype.fen = function () {
+    var s = '', b = this.b;
+    for (var r = 7; r >= 0; r--) {
+      var e = 0;
+      for (var f = 0; f < 8; f++) {
+        var p = b[r * 16 + f];
+        if (!p) { e++; continue; }
+        if (e) { s += e; e = 0; }
+        s += PCH[p];
+      }
+      if (e) s += e;
+      if (r) s += '/';
+    }
+    var c = '';
+    if (this.castle & 1) c += 'K';
+    if (this.castle & 2) c += 'Q';
+    if (this.castle & 4) c += 'k';
+    if (this.castle & 8) c += 'q';
+    return s + ' ' + (this.side ? 'b' : 'w') + ' ' + (c || '-') + ' ' + (this.ep >= 0 ? sqName(this.ep) : '-') + ' ' + this.half + ' ' + this.full;
+  };
+
+  Pos.prototype.key = function () { return this.fen().split(' ').slice(0, 4).join(' '); };
+
+  Pos.prototype.attacked = function (sq, by) {
+    var b = this.b, t, i, d, s, p;
+    if (by === WHITE) {
+      t = sq - 15; if (!(t & 0x88) && b[t] === PAWN) return true;
+      t = sq - 17; if (!(t & 0x88) && b[t] === PAWN) return true;
+    } else {
+      t = sq + 15; if (!(t & 0x88) && b[t] === (PAWN | 8)) return true;
+      t = sq + 17; if (!(t & 0x88) && b[t] === (PAWN | 8)) return true;
+    }
+    var cb = by << 3;
+    for (i = 0; i < 8; i++) {
+      t = sq + KN[i]; if (!(t & 0x88) && b[t] === (KNIGHT | cb)) return true;
+      t = sq + KI[i]; if (!(t & 0x88) && b[t] === (KING | cb)) return true;
+    }
+    for (i = 0; i < 4; i++) {
+      d = BI[i]; s = sq + d;
+      while (!(s & 0x88)) {
+        p = b[s];
+        if (p) { if (p === (BISHOP | cb) || p === (QUEEN | cb)) return true; break; }
+        s += d;
+      }
+      d = RO[i]; s = sq + d;
+      while (!(s & 0x88)) {
+        p = b[s];
+        if (p) { if (p === (ROOK | cb) || p === (QUEEN | cb)) return true; break; }
+        s += d;
+      }
+    }
+    return false;
+  };
+
+  Pos.prototype.inCheck = function (side) {
+    if (side === undefined) side = this.side;
+    return this.attacked(this.king[side], side ^ 1);
+  };
+
+  function mk(from, to, promo, fl) { return from | (to << 7) | (promo << 14) | (fl << 17); }
+
+  // generate pseudo-legal moves into arr starting at n; returns new n
+  Pos.prototype.gen = function (arr, n, capsOnly) {
+    var b = this.b, us = this.side, them = us ^ 1, ub = us << 3;
+    var sq, p, t, i, d, s, q, fwd, startR, promoR;
+    fwd = us === WHITE ? 16 : -16;
+    startR = us === WHITE ? 1 : 6; promoR = us === WHITE ? 6 : 1;
+    for (sq = 0; sq < 128; sq++) {
+      if (sq & 0x88) { sq += 7; continue; }
+      p = b[sq];
+      if (!p || (p >> 3) !== us) continue;
+      t = p & 7;
+      if (t === PAWN) {
+        var r = sq >> 4;
+        s = sq + fwd;
+        if (!b[s]) {
+          if (r === promoR) {
+            arr[n++] = mk(sq, s, QUEEN, F_PROMO);
+            if (!capsOnly) { arr[n++] = mk(sq, s, KNIGHT, F_PROMO); arr[n++] = mk(sq, s, ROOK, F_PROMO); arr[n++] = mk(sq, s, BISHOP, F_PROMO); }
+          } else if (!capsOnly) {
+            arr[n++] = mk(sq, s, 0, 0);
+            if (r === startR && !b[s + fwd]) arr[n++] = mk(sq, s + fwd, 0, F_DOUBLE);
+          }
+        }
+        for (i = -1; i <= 1; i += 2) {
+          s = sq + fwd + i;
+          if (s & 0x88) continue;
+          q = b[s];
+          if (q && (q >> 3) === them) {
+            if (r === promoR) {
+              arr[n++] = mk(sq, s, QUEEN, F_PROMO | F_CAP);
+              if (!capsOnly) { arr[n++] = mk(sq, s, KNIGHT, F_PROMO | F_CAP); arr[n++] = mk(sq, s, ROOK, F_PROMO | F_CAP); arr[n++] = mk(sq, s, BISHOP, F_PROMO | F_CAP); }
+            } else arr[n++] = mk(sq, s, 0, F_CAP);
+          } else if (s === this.ep) {
+            arr[n++] = mk(sq, s, 0, F_CAP | F_EP);
+          }
+        }
+      } else if (t === KNIGHT || t === KING) {
+        var offs = t === KNIGHT ? KN : KI;
+        for (i = 0; i < 8; i++) {
+          s = sq + offs[i];
+          if (s & 0x88) continue;
+          q = b[s];
+          if (!q) { if (!capsOnly) arr[n++] = mk(sq, s, 0, 0); }
+          else if ((q >> 3) === them) arr[n++] = mk(sq, s, 0, F_CAP);
+        }
+        if (t === KING && !capsOnly) {
+          if (us === WHITE && sq === 4) {
+            if ((this.castle & 1) && !b[5] && !b[6] && b[7] === ROOK && !this.attacked(4, BLACK) && !this.attacked(5, BLACK) && !this.attacked(6, BLACK)) arr[n++] = mk(4, 6, 0, F_CASTLE);
+            if ((this.castle & 2) && !b[3] && !b[2] && !b[1] && b[0] === ROOK && !this.attacked(4, BLACK) && !this.attacked(3, BLACK) && !this.attacked(2, BLACK)) arr[n++] = mk(4, 2, 0, F_CASTLE);
+          } else if (us === BLACK && sq === 116) {
+            if ((this.castle & 4) && !b[117] && !b[118] && b[119] === (ROOK | 8) && !this.attacked(116, WHITE) && !this.attacked(117, WHITE) && !this.attacked(118, WHITE)) arr[n++] = mk(116, 118, 0, F_CASTLE);
+            if ((this.castle & 8) && !b[115] && !b[114] && !b[113] && b[112] === (ROOK | 8) && !this.attacked(116, WHITE) && !this.attacked(115, WHITE) && !this.attacked(114, WHITE)) arr[n++] = mk(116, 114, 0, F_CASTLE);
+          }
+        }
+      } else {
+        var dirs = t === BISHOP ? BI : t === ROOK ? RO : KI;
+        var nd = t === QUEEN ? 8 : 4;
+        for (i = 0; i < nd; i++) {
+          d = dirs[i]; s = sq + d;
+          while (!(s & 0x88)) {
+            q = b[s];
+            if (!q) { if (!capsOnly) arr[n++] = mk(sq, s, 0, 0); }
+            else { if ((q >> 3) === them) arr[n++] = mk(sq, s, 0, F_CAP); break; }
+            s += d;
+          }
+        }
+      }
+    }
+    return n;
+  };
+
+  Pos.prototype.make = function (m) {
+    var from = m & 127, to = (m >> 7) & 127, promo = (m >> 14) & 7, fl = m >>> 17;
+    var b = this.b, us = this.side, sp = this.sp;
+    var p = b[from], cap = b[to];
+    this.uMove[sp] = m; this.uCastle[sp] = this.castle; this.uEp[sp] = this.ep;
+    this.uHalf[sp] = this.half; this.uH1[sp] = this.h1; this.uH2[sp] = this.h2;
+    this.hist1[sp] = this.h1;
+    var h1 = this.h1, h2 = this.h2;
+    if (this.ep >= 0) { h1 ^= ZE1[this.ep & 7]; h2 ^= ZE2[this.ep & 7]; }
+    h1 ^= ZC1[this.castle]; h2 ^= ZC2[this.castle];
+    if (fl & F_EP) {
+      var cs = to + (us === WHITE ? -16 : 16);
+      cap = b[cs]; b[cs] = 0;
+      h1 ^= Z1[cap * 128 + cs]; h2 ^= Z2[cap * 128 + cs];
+      this.uCap[sp] = cap;
+    } else {
+      this.uCap[sp] = cap;
+      if (cap) { h1 ^= Z1[cap * 128 + to]; h2 ^= Z2[cap * 128 + to]; }
+    }
+    b[from] = 0;
+    h1 ^= Z1[p * 128 + from]; h2 ^= Z2[p * 128 + from];
+    var np = promo ? (promo | (us << 3)) : p;
+    b[to] = np;
+    h1 ^= Z1[np * 128 + to]; h2 ^= Z2[np * 128 + to];
+    if ((p & 7) === KING) {
+      this.king[us] = to;
+      if (fl & F_CASTLE) {
+        var rf, rt;
+        if (to === 6) { rf = 7; rt = 5; } else if (to === 2) { rf = 0; rt = 3; }
+        else if (to === 118) { rf = 119; rt = 117; } else { rf = 112; rt = 115; }
+        var rk = b[rf]; b[rf] = 0; b[rt] = rk;
+        h1 ^= Z1[rk * 128 + rf] ^ Z1[rk * 128 + rt]; h2 ^= Z2[rk * 128 + rf] ^ Z2[rk * 128 + rt];
+      }
+    }
+    this.castle &= CASTLE_MASK[from] & CASTLE_MASK[to];
+    h1 ^= ZC1[this.castle]; h2 ^= ZC2[this.castle];
+    if (fl & F_DOUBLE) {
+      this.ep = from + (us === WHITE ? 16 : -16);
+      h1 ^= ZE1[this.ep & 7]; h2 ^= ZE2[this.ep & 7];
+    } else this.ep = -1;
+    this.half = ((p & 7) === PAWN || cap) ? 0 : this.half + 1;
+    if (us === BLACK) this.full++;
+    this.side = us ^ 1;
+    h1 ^= ZS1; h2 ^= ZS2;
+    this.h1 = h1; this.h2 = h2;
+    this.sp = sp + 1;
+  };
+
+  Pos.prototype.unmake = function () {
+    var sp = --this.sp;
+    var m = this.uMove[sp];
+    var from = m & 127, to = (m >> 7) & 127, promo = (m >> 14) & 7, fl = m >>> 17;
+    var b = this.b;
+    this.side ^= 1;
+    var us = this.side;
+    var p = b[to];
+    if (promo) p = PAWN | (us << 3);
+    b[from] = p;
+    if (fl & F_EP) {
+      b[to] = 0;
+      b[to + (us === WHITE ? -16 : 16)] = this.uCap[sp];
+    } else b[to] = this.uCap[sp];
+    if ((p & 7) === KING) {
+      this.king[us] = from;
+      if (fl & F_CASTLE) {
+        var rf, rt;
+        if (to === 6) { rf = 7; rt = 5; } else if (to === 2) { rf = 0; rt = 3; }
+        else if (to === 118) { rf = 119; rt = 117; } else { rf = 112; rt = 115; }
+        b[rf] = b[rt]; b[rt] = 0;
+      }
+    }
+    if (us === BLACK) this.full--;
+    this.castle = this.uCastle[sp]; this.ep = this.uEp[sp]; this.half = this.uHalf[sp];
+    this.h1 = this.uH1[sp]; this.h2 = this.uH2[sp];
+  };
+
+  Pos.prototype.makeNull = function () {
+    var sp = this.sp;
+    this.uMove[sp] = 0; this.uCap[sp] = 0; this.uCastle[sp] = this.castle; this.uEp[sp] = this.ep;
+    this.uHalf[sp] = this.half; this.uH1[sp] = this.h1; this.uH2[sp] = this.h2; this.hist1[sp] = this.h1;
+    if (this.ep >= 0) { this.h1 ^= ZE1[this.ep & 7]; this.h2 ^= ZE2[this.ep & 7]; }
+    this.ep = -1; this.side ^= 1; this.h1 ^= ZS1; this.h2 ^= ZS2; this.half++;
+    this.sp = sp + 1;
+  };
+  Pos.prototype.unmakeNull = function () {
+    var sp = --this.sp;
+    this.side ^= 1; this.ep = this.uEp[sp]; this.half = this.uHalf[sp];
+    this.h1 = this.uH1[sp]; this.h2 = this.uH2[sp];
+  };
+
+  Pos.prototype.legalMoves = function () {
+    var arr = new Int32Array(256), n = this.gen(arr, 0, false), out = [];
+    var us = this.side;
+    for (var i = 0; i < n; i++) {
+      this.make(arr[i]);
+      if (!this.attacked(this.king[us], us ^ 1)) out.push(arr[i]);
+      this.unmake();
+    }
+    return out;
+  };
+
+  Pos.prototype.isRepetition = function (count) {
+    // positions reachable for repetition: same side to move, since last irreversible move
+    var c = 0, lim = Math.max(0, this.sp - this.half);
+    for (var i = this.sp - 2; i >= lim; i -= 2) {
+      if (this.hist1[i] === this.h1) { c++; if (c >= count) return true; }
+    }
+    return false;
+  };
+
+  Pos.prototype.insufficient = function () {
+    var b = this.b, minors = 0, bishopsColors = [0, 0], knights = 0;
+    for (var sq = 0; sq < 128; sq++) {
+      if (sq & 0x88) { sq += 7; continue; }
+      var t = b[sq] & 7;
+      if (!t || t === KING) continue;
+      if (t === PAWN || t === ROOK || t === QUEEN) return false;
+      minors++;
+      if (t === KNIGHT) knights++;
+      else bishopsColors[((sq >> 4) + (sq & 7)) & 1]++;
+    }
+    if (minors <= 1) return true;
+    if (knights === 0 && (bishopsColors[0] === 0 || bishopsColors[1] === 0)) return true;
+    return false;
+  };
+
+  // ---------- notation ----------
+  function moveUci(m) {
+    var s = sqName(m & 127) + sqName((m >> 7) & 127);
+    var pr = (m >> 14) & 7;
+    if (pr) s += ' pnbrqk'[pr];
+    return s;
+  }
+
+  Pos.prototype.findUci = function (uci) {
+    var lm = this.legalMoves();
+    for (var i = 0; i < lm.length; i++) if (moveUci(lm[i]) === uci) return lm[i];
+    // allow missing promotion letter -> queen
+    for (i = 0; i < lm.length; i++) if (moveUci(lm[i]) === uci + 'q') return lm[i];
+    return 0;
+  };
+
+  Pos.prototype.san = function (m, legal) {
+    var from = m & 127, to = (m >> 7) & 127, promo = (m >> 14) & 7, fl = m >>> 17;
+    var p = this.b[from] & 7, s;
+    if (fl & F_CASTLE) s = (to & 7) === 6 ? 'O-O' : 'O-O-O';
+    else {
+      s = '';
+      if (p !== PAWN) {
+        s = ' PNBRQK'[p];
+        legal = legal || this.legalMoves();
+        var sameFile = false, sameRank = false, amb = false;
+        for (var i = 0; i < legal.length; i++) {
+          var o = legal[i], of = o & 127;
+          if (o === m || ((o >> 7) & 127) !== to || of === from || (this.b[of] & 7) !== p) continue;
+          amb = true;
+          if ((of & 7) === (from & 7)) sameFile = true;
+          if ((of >> 4) === (from >> 4)) sameRank = true;
+        }
+        if (amb) {
+          if (!sameFile) s += 'abcdefgh'[from & 7];
+          else if (!sameRank) s += (from >> 4) + 1;
+          else s += sqName(from);
+        }
+      } else if (fl & F_CAP) s = 'abcdefgh'[from & 7];
+      if (fl & F_CAP) s += 'x';
+      s += sqName(to);
+      if (promo) s += '=' + ' PNBRQK'[promo];
+    }
+    this.make(m);
+    if (this.inCheck()) s += this.legalMoves().length ? '+' : '#';
+    this.unmake();
+    return s;
+  };
+
+  // ---------- evaluation ----------
+  Pos.prototype.evaluate = function () {
+    var b = this.b, mg = 0, eg = 0, phase = 0, sq, p, t;
+    var wb = 0, bb = 0;
+    // pawn file info: min white pawn rank, max black pawn rank (per file), counts
+    var wMin = [8, 8, 8, 8, 8, 8, 8, 8], bMax = [-1, -1, -1, -1, -1, -1, -1, -1];
+    var wMax = [-1, -1, -1, -1, -1, -1, -1, -1], bMin = [8, 8, 8, 8, 8, 8, 8, 8];
+    var wCnt = [0, 0, 0, 0, 0, 0, 0, 0], bCnt = [0, 0, 0, 0, 0, 0, 0, 0];
+    for (sq = 0; sq < 128; sq++) {
+      if (sq & 0x88) { sq += 7; continue; }
+      p = b[sq];
+      if (!p) continue;
+      mg += EMG[p * 128 + sq]; eg += EEG[p * 128 + sq];
+      t = p & 7;
+      phase += PHASE_INC[t];
+      if (t === BISHOP) { if (p & 8) bb++; else wb++; }
+      else if (t === PAWN) {
+        var r = sq >> 4, f = sq & 7;
+        if (p & 8) { bCnt[f]++; if (r > bMax[f]) bMax[f] = r; if (r < bMin[f]) bMin[f] = r; }
+        else { wCnt[f]++; if (r < wMin[f]) wMin[f] = r; if (r > wMax[f]) wMax[f] = r; }
+      }
+    }
+    if (wb >= 2) { mg += 30; eg += 50; }
+    if (bb >= 2) { mg -= 30; eg -= 50; }
+    for (var f2 = 0; f2 < 8; f2++) {
+      var l = f2 > 0 ? f2 - 1 : 0, rr = f2 < 7 ? f2 + 1 : 7;
+      if (wCnt[f2]) {
+        // most advanced white pawn on this file
+        var wr = wMax[f2];
+        var blocked = false;
+        for (var ff = l; ff <= rr; ff++) if (bMax[ff] > wr) { blocked = true; break; }
+        if (!blocked) { mg += PASSED_MG[wr]; eg += PASSED_EG[wr]; }
+        if (wCnt[f2] > 1) { mg -= 10; eg -= 20; }
+        if ((f2 === 0 || !wCnt[f2 - 1]) && (f2 === 7 || !wCnt[f2 + 1])) { mg -= 10; eg -= 12; }
+      }
+      if (bCnt[f2]) {
+        var br = bMin[f2];
+        var blocked2 = false;
+        for (var fg = l; fg <= rr; fg++) if (wCnt[fg] && wMin[fg] < br) { blocked2 = true; break; }
+        if (!blocked2) { mg -= PASSED_MG[7 - br]; eg -= PASSED_EG[7 - br]; }
+        if (bCnt[f2] > 1) { mg += 10; eg += 20; }
+        if ((f2 === 0 || !bCnt[f2 - 1]) && (f2 === 7 || !bCnt[f2 + 1])) { mg += 10; eg += 12; }
+      }
+    }
+    if (phase > 24) phase = 24;
+    var score = ((mg * phase) + (eg * (24 - phase))) / 24 | 0;
+    // drawish endgames: scale down when the stronger side has no pawns and little extra
+    score += this.side === WHITE ? 10 : -10;
+    return this.side === WHITE ? score : -score;
+  };
+
+  Pos.prototype.nonPawn = function (side) {
+    var b = this.b, cb = side << 3;
+    for (var sq = 0; sq < 128; sq++) {
+      if (sq & 0x88) { sq += 7; continue; }
+      var p = b[sq];
+      if (p && (p & 8) === cb) { var t = p & 7; if (t !== PAWN && t !== KING) return true; }
+    }
+    return false;
+  };
+
+  // ---------- static exchange ----------
+  // least valuable attacker of sq belonging to side, on the current board. returns square or -1
+  Pos.prototype.lva = function (sq, side) {
+    var b = this.b, cb = side << 3, t, i, s, d, p;
+    if (side === WHITE) {
+      t = sq - 15; if (!(t & 0x88) && b[t] === PAWN) return t;
+      t = sq - 17; if (!(t & 0x88) && b[t] === PAWN) return t;
+    } else {
+      t = sq + 15; if (!(t & 0x88) && b[t] === (PAWN | 8)) return t;
+      t = sq + 17; if (!(t & 0x88) && b[t] === (PAWN | 8)) return t;
+    }
+    for (i = 0; i < 8; i++) { t = sq + KN[i]; if (!(t & 0x88) && b[t] === (KNIGHT | cb)) return t; }
+    var best = -1, bestV = 99999;
+    for (i = 0; i < 8; i++) {
+      d = KI[i]; s = sq + d;
+      while (!(s & 0x88)) {
+        p = b[s];
+        if (p) {
+          if ((p & 8) === cb) {
+            var pt = p & 7, diag = i < 4;
+            if ((pt === QUEEN) || (diag && pt === BISHOP) || (!diag && pt === ROOK)) {
+              if (SEEV[pt] < bestV) { bestV = SEEV[pt]; best = s; }
+            }
+          }
+          break;
+        }
+        s += d;
+      }
+    }
+    if (best >= 0) return best;
+    for (i = 0; i < 8; i++) { t = sq + KI[i]; if (!(t & 0x88) && b[t] === (KING | cb)) return t; }
+    return -1;
+  };
+
+  // SEE of side capturing on sq (the piece there). gain for 'side'.
+  Pos.prototype.seeSquare = function (sq, side) {
+    var b = this.b, saved = [], gain = [], dpt = 0;
+    var target = b[sq];
+    if (!target) return 0;
+    var from = this.lva(sq, side);
+    if (from < 0) return 0;
+    var cur = target, s = side;
+    gain[0] = SEEV[cur & 7];
+    var onSq = b[from];
+    saved.push(from, b[from]); b[from] = 0;
+    var occupant = onSq;
+    while (true) {
+      dpt++;
+      s ^= 1;
+      var nf = this.lva(sq, s);
+      if (nf < 0) break;
+      gain[dpt] = SEEV[occupant & 7] - gain[dpt - 1];
+      occupant = b[nf];
+      saved.push(nf, b[nf]); b[nf] = 0;
+      if ((occupant & 7) === KING) {
+        // king can only capture if square not defended further
+        var more = this.lva(sq, s ^ 1);
+        if (more >= 0) { dpt++; gain[dpt] = 99999; break; }
+      }
+    }
+    for (var i = saved.length - 2; i >= 0; i -= 2) b[saved[i]] = saved[i + 1];
+    while (--dpt) gain[dpt - 1] = -Math.max(-gain[dpt - 1], gain[dpt]);
+    return gain[0];
+  };
+
+  // how much material can the side to move win right away by a capture (best SEE over targets)
+  Pos.prototype.maxThreat = function () {
+    var b = this.b, us = this.side, them = us ^ 1, best = 0;
+    for (var sq = 0; sq < 128; sq++) {
+      if (sq & 0x88) { sq += 7; continue; }
+      var p = b[sq];
+      if (!p || (p >> 3) !== them || (p & 7) === KING) continue;
+      var g = this.seeSquare(sq, us);
+      if (g > best) best = g;
+    }
+    return best;
+  };
+
+  // ---------- transposition table ----------
+  var TT_BITS = 19, TT_SIZE = 1 << TT_BITS, TT_MASK = TT_SIZE - 1;
+  var ttKey = new Int32Array(TT_SIZE), ttMove = new Int32Array(TT_SIZE), ttScore = new Int16Array(TT_SIZE);
+  var ttDepth = new Int8Array(TT_SIZE), ttFlag = new Int8Array(TT_SIZE);
+  var TT_EXACT = 1, TT_LOWER = 2, TT_UPPER = 3;
+  function ttClear() { ttKey.fill(0); ttMove.fill(0); ttFlag.fill(0); ttDepth.fill(0); }
+
+  // ---------- search ----------
+  var S = {
+    pos: null, nodes: 0, stop: false, deadline: 0, nodeLimit: 0,
+    killers: new Int32Array(MAXPLY * 2), history: new Int32Array(16 * 128),
+    moves: new Int32Array(MAXPLY * 256), scores: new Int32Array(MAXPLY * 256),
+    rootPly: 0
+  };
+
+  function now() { return (typeof performance !== 'undefined' ? performance.now() : Date.now()); }
+
+  function checkTime() {
+    if ((S.nodes & 1023) === 0) {
+      if (now() > S.deadline || (S.nodeLimit && S.nodes > S.nodeLimit)) S.stop = true;
+    }
+  }
+
+  function scoreMoves(pos, base, n, ttm, ply) {
+    var b = pos.b, mv = S.moves, sc = S.scores;
+    var k1 = S.killers[ply * 2], k2 = S.killers[ply * 2 + 1];
+    for (var i = base; i < base + n; i++) {
+      var m = mv[i];
+      if (m === ttm) { sc[i] = 2000000; continue; }
+      var fl = m >>> 17, to = (m >> 7) & 127, from = m & 127;
+      if (fl & F_CAP) {
+        var victim = (fl & F_EP) ? PAWN : (b[to] & 7);
+        sc[i] = 1000000 + VAL[victim] * 10 - (b[from] & 7);
+        if (fl & F_PROMO) sc[i] += 9000;
+      } else if (fl & F_PROMO) {
+        sc[i] = ((m >> 14) & 7) === QUEEN ? 950000 : -100000;
+      } else if (m === k1) sc[i] = 900000;
+      else if (m === k2) sc[i] = 800000;
+      else sc[i] = S.history[b[from] * 128 + to];
+    }
+  }
+
+  function pick(base, i, end) {
+    var mv = S.moves, sc = S.scores, bi = i, bs = sc[i];
+    for (var j = i + 1; j < end; j++) if (sc[j] > bs) { bs = sc[j]; bi = j; }
+    if (bi !== i) {
+      var t = mv[i]; mv[i] = mv[bi]; mv[bi] = t;
+      t = sc[i]; sc[i] = sc[bi]; sc[bi] = t;
+    }
+    return mv[i];
+  }
+
+  function qsearch(pos, alpha, beta, ply) {
+    S.nodes++; checkTime();
+    if (S.stop) return 0;
+    var inChk = pos.inCheck();
+    var stand = 0;
+    if (ply >= MAXPLY - 1) return pos.evaluate();
+    if (!inChk) {
+      stand = pos.evaluate();
+      if (stand >= beta) return stand;
+      if (stand > alpha) alpha = stand;
+    }
+    var base = ply * 256;
+    var n = pos.gen(S.moves, base, !inChk) - base;
+    scoreMoves(pos, base, n, 0, ply);
+    var us = pos.side, legal = 0, best = inChk ? -INF : stand;
+    for (var i = base; i < base + n; i++) {
+      var m = pick(base, i, base + n);
+      var fl = m >>> 17;
+      if (!inChk && (fl & F_CAP)) {
+        var victim = (fl & F_EP) ? PAWN : (pos.b[(m >> 7) & 127] & 7);
+        if (stand + VAL[victim] + 200 < alpha && !(fl & F_PROMO)) continue;
+        // skip clearly losing captures
+        var att = pos.b[m & 127] & 7;
+        if (att !== KING && VAL[att] > VAL[victim] && seeCapture(pos, m) < 0) continue;
+      }
+      pos.make(m);
+      if (pos.attacked(pos.king[us], us ^ 1)) { pos.unmake(); continue; }
+      legal++;
+      var sc = -qsearch(pos, -beta, -alpha, ply + 1);
+      pos.unmake();
+      if (S.stop) return 0;
+      if (sc > best) {
+        best = sc;
+        if (sc > alpha) { alpha = sc; if (sc >= beta) return sc; }
+      }
+    }
+    if (inChk && legal === 0) return -MATE + ply;
+    return best;
+  }
+
+  function seeCapture(pos, m) {
+    // SEE of making capture m: value captured minus what we lose on that square afterwards
+    var from = m & 127, to = (m >> 7) & 127, b = pos.b;
+    var victim = b[to] & 7, mover = b[from];
+    var us = pos.side;
+    var savedTo = b[to];
+    b[to] = mover; b[from] = 0;
+    var back = pos.seeSquare(to, us ^ 1);
+    b[from] = mover; b[to] = savedTo;
+    return SEEV[victim] - Math.max(0, back);
+  }
+
+  function search(pos, depth, alpha, beta, ply, allowNull) {
+    var pvNode = beta - alpha > 1;
+    if (ply > 0) {
+      if (pos.half >= 100 || pos.isRepetition(1) || pos.insufficient()) return 0;
+      // mate distance pruning
+      var ma = -MATE + ply, mb = MATE - ply - 1;
+      if (ma > alpha) alpha = ma;
+      if (mb < beta) beta = mb;
+      if (alpha >= beta) return alpha;
+    }
+    var inChk = pos.inCheck();
+    if (inChk) depth++;
+    if (depth <= 0) return qsearch(pos, alpha, beta, ply);
+    S.nodes++; checkTime();
+    if (S.stop) return 0;
+    if (ply >= MAXPLY - 2) return pos.evaluate();
+
+    var idx = pos.h1 & TT_MASK, ttm = 0;
+    if (ttKey[idx] === pos.h2) {
+      ttm = ttMove[idx];
+      if (ply > 0 && ttDepth[idx] >= depth && !pvNode) {
+        var ts = ttScore[idx];
+        if (ts > MATE_BOUND) ts -= ply; else if (ts < -MATE_BOUND) ts += ply;
+        var tf = ttFlag[idx];
+        if (tf === TT_EXACT || (tf === TT_LOWER && ts >= beta) || (tf === TT_UPPER && ts <= alpha)) return ts;
+      }
+    }
+
+    var staticEval = inChk ? -INF : pos.evaluate();
+    var us = pos.side;
+
+    if (!pvNode && !inChk && ply > 0) {
+      // reverse futility
+      if (depth <= 4 && staticEval - 90 * depth >= beta && Math.abs(beta) < MATE_BOUND) return staticEval;
+      // null move
+      if (allowNull && depth >= 3 && staticEval >= beta && pos.nonPawn(us)) {
+        var R = 3 + (depth >= 7 ? 1 : 0);
+        pos.makeNull();
+        var ns = -search(pos, depth - 1 - R, -beta, -beta + 1, ply + 1, false);
+        pos.unmakeNull();
+        if (S.stop) return 0;
+        if (ns >= beta) return ns >= MATE_BOUND ? beta : ns;
+      }
+    }
+
+    // internal iterative reduction: no tt move at high depth
+    if (!ttm && depth >= 5 && pvNode) depth--;
+
+    var base = ply * 256;
+    var n = pos.gen(S.moves, base, false) - base;
+    scoreMoves(pos, base, n, ttm, ply);
+    var legal = 0, best = -INF, bestMove = 0, oldAlpha = alpha;
+    var futile = !pvNode && !inChk && depth <= 3 && staticEval + 120 * depth <= alpha;
+
+    for (var i = base; i < base + n; i++) {
+      var m = pick(base, i, base + n);
+      var fl = m >>> 17;
+      var quiet = !(fl & (F_CAP | F_PROMO));
+      pos.make(m);
+      if (pos.attacked(pos.king[us], us ^ 1)) { pos.unmake(); continue; }
+      legal++;
+      var givesCheck = pos.attacked(pos.king[us ^ 1], us);
+      if (futile && quiet && legal > 1 && !givesCheck) { pos.unmake(); continue; }
+      // late move pruning at shallow depth
+      if (!pvNode && !inChk && quiet && !givesCheck && depth <= 3 && legal > 4 + depth * depth * 2 && best > -MATE_BOUND) { pos.unmake(); continue; }
+      var sc;
+      if (legal === 1) {
+        sc = -search(pos, depth - 1, -beta, -alpha, ply + 1, true);
+      } else {
+        var red = 0;
+        if (depth >= 3 && quiet && !inChk && !givesCheck && legal > 3) {
+          red = Math.floor(0.7 + Math.log(depth) * Math.log(legal) / 2.4);
+          if (pvNode) red--;
+          if (red < 0) red = 0;
+          if (red > depth - 2) red = depth - 2;
+        }
+        sc = -search(pos, depth - 1 - red, -alpha - 1, -alpha, ply + 1, true);
+        if (sc > alpha && red > 0) sc = -search(pos, depth - 1, -alpha - 1, -alpha, ply + 1, true);
+        if (sc > alpha && sc < beta) sc = -search(pos, depth - 1, -beta, -alpha, ply + 1, true);
+      }
+      pos.unmake();
+      if (S.stop) return 0;
+      if (sc > best) {
+        best = sc; bestMove = m;
+        if (sc > alpha) {
+          alpha = sc;
+          if (sc >= beta) {
+            if (quiet) {
+              if (S.killers[ply * 2] !== m) { S.killers[ply * 2 + 1] = S.killers[ply * 2]; S.killers[ply * 2] = m; }
+              var hi = pos.b[m & 127] * 128 + ((m >> 7) & 127);
+              S.history[hi] += depth * depth;
+              if (S.history[hi] > 400000) for (var h = 0; h < S.history.length; h++) S.history[h] >>= 1;
+            }
+            break;
+          }
+        }
+      }
+    }
+    if (legal === 0) return inChk ? -MATE + ply : 0;
+
+    var flag = best >= beta ? TT_LOWER : (best > oldAlpha ? TT_EXACT : TT_UPPER);
+    if (ttKey[idx] !== pos.h2 || depth >= ttDepth[idx] || flag === TT_EXACT) {
+      var st = best;
+      if (st > MATE_BOUND) st += ply; else if (st < -MATE_BOUND) st -= ply;
+      ttKey[idx] = pos.h2; ttMove[idx] = bestMove || ttm; ttScore[idx] = st; ttDepth[idx] = depth; ttFlag[idx] = flag;
+    }
+    return best;
+  }
+
+  function pvFromTT(pos, first, maxLen) {
+    var line = [], made = 0;
+    if (first) { line.push(first); pos.make(first); made++; }
+    var seen = {};
+    while (line.length < maxLen) {
+      var idx = pos.h1 & TT_MASK;
+      if (ttKey[idx] !== pos.h2) break;
+      var m = ttMove[idx];
+      if (!m || seen[pos.h1]) break;
+      seen[pos.h1] = 1;
+      var lm = pos.legalMoves();
+      if (lm.indexOf(m) < 0) break;
+      line.push(m); pos.make(m); made++;
+    }
+    while (made--) pos.unmake();
+    return line;
+  }
+
+  function resetSearch(timeMs, nodeLimit) {
+    S.nodes = 0; S.stop = false; S.deadline = now() + timeMs; S.nodeLimit = nodeLimit || 0;
+    S.killers.fill(0);
+    for (var i = 0; i < S.history.length; i++) S.history[i] >>= 2;
+  }
+
+  // standard best-move search with iterative deepening + aspiration windows
+  function bestMove(pos, timeMs, maxDepth) {
+    resetSearch(timeMs);
+    var legal = pos.legalMoves();
+    if (!legal.length) return null;
+    var best = legal[0], bestScore = 0, done = 0, prev = 0;
+    for (var d = 1; d <= maxDepth; d++) {
+      var alpha = -INF, beta = INF, delta = 35;
+      if (d >= 4) { alpha = prev - delta; beta = prev + delta; }
+      var sc;
+      while (true) {
+        sc = search(pos, d, alpha, beta, 0, false);
+        if (S.stop) break;
+        if (sc <= alpha) { alpha = Math.max(-INF, alpha - delta * 3); delta *= 3; }
+        else if (sc >= beta) { beta = Math.min(INF, beta + delta * 3); delta *= 3; }
+        else break;
+      }
+      if (S.stop) break;
+      var idx = pos.h1 & TT_MASK;
+      if (ttKey[idx] === pos.h2 && ttMove[idx]) best = ttMove[idx];
+      bestScore = sc; prev = sc; done = d;
+      if (Math.abs(sc) > MATE_BOUND && d > 6) break;
+      // stop early if we likely can't finish the next depth
+      if (now() > S.deadline - (timeMs * 0.45)) break;
+    }
+    return { move: best, score: bestScore, depth: done, nodes: S.nodes, pv: pvFromTT(pos, best, 12) };
+  }
+
+  // search every root move with an exact score. returns [{m, score}] sorted best first
+  function searchAll(pos, timeMs, maxDepth, minDepth) {
+    resetSearch(timeMs);
+    var legal = pos.legalMoves();
+    var results = legal.map(function (m) { return { m: m, score: 0, depth: 0 }; });
+    if (!legal.length) return { list: results, depth: 0 };
+    var completed = 0, us = pos.side;
+    minDepth = minDepth || 1;
+    for (var d = 1; d <= maxDepth; d++) {
+      var temp = [];
+      // search previous best first so the tt fills well
+      results.sort(function (a, b) { return b.score - a.score; });
+      for (var i = 0; i < results.length; i++) {
+        var r = results[i];
+        pos.make(r.m);
+        var sc;
+        if (d >= 3) {
+          var a = r.score - 60, bt = r.score + 60, delta = 60;
+          while (true) {
+            sc = -search(pos, d - 1, -bt, -a, 1, true);
+            if (S.stop) break;
+            if (sc <= a) { a = Math.max(-INF, a - delta * 4); delta *= 4; }
+            else if (sc >= bt) { bt = Math.min(INF, bt + delta * 4); delta *= 4; }
+            else break;
+          }
+        } else sc = -search(pos, d - 1, -INF, INF, 1, true);
+        pos.unmake();
+        if (S.stop) break;
+        temp.push(sc);
+      }
+      if (S.stop && d > minDepth) break;
+      if (!S.stop || temp.length === results.length) {
+        for (var j = 0; j < results.length; j++) { results[j].score = temp[j]; results[j].depth = d; }
+        completed = d;
+      }
+      if (S.stop) break;
+      if (now() > S.deadline - timeMs * 0.4) break;
+      // a forced mate everywhere? no need to go deeper
+      var allMate = results.every(function (x) { return Math.abs(x.score) > MATE_BOUND; });
+      if (allMate && d >= 4) break;
+      if (d >= minDepth) S.stop = false;
+    }
+    results.sort(function (a, b) { return b.score - a.score; });
+    return { list: results, depth: completed };
+  }
+
+  // ---------- win probability & classification ----------
+  function scoreToCp(sc) {
+    if (sc > MATE_BOUND) return 10000 - (MATE - sc);
+    if (sc < -MATE_BOUND) return -10000 + (MATE + sc);
+    return sc;
+  }
+  function winProb(sc) {
+    if (sc > MATE_BOUND) return 1;
+    if (sc < -MATE_BOUND) return 0;
+    return 1 / (1 + Math.exp(-0.00368208 * sc));
+  }
+  function mateIn(sc) {
+    if (sc > MATE_BOUND) return Math.ceil((MATE - sc) / 2);
+    if (sc < -MATE_BOUND) return -Math.ceil((MATE + sc) / 2);
+    return 0;
+  }
+
+  var CATEGORIES = [
+    { id: 'brilliant', name: 'brilliant', glyph: '!!', nag: 3 },
+    { id: 'great', name: 'great', glyph: '!', nag: 1 },
+    { id: 'tricky', name: 'tricky', glyph: '!?', nag: 5 },
+    { id: 'best', name: 'best', glyph: 'star', nag: 0 },
+    { id: 'excellent', name: 'excellent', glyph: 'up', nag: 0 },
+    { id: 'good', name: 'good', glyph: 'check', nag: 0 },
+    { id: 'book', name: 'book', glyph: 'book', nag: 0 },
+    { id: 'forced', name: 'forced', glyph: 'arrow', nag: 0 },
+    { id: 'inaccuracy', name: 'inaccuracy', glyph: '?!', nag: 6 },
+    { id: 'mistake', name: 'mistake', glyph: '?', nag: 2 },
+    { id: 'miss', name: 'miss', glyph: 'x', nag: 2 },
+    { id: 'blunder', name: 'blunder', glyph: '??', nag: 4 }
+  ];
+
+  // classify every move in an analysis. a = { moves: [{uci, score, sac, trap, capture, recapture}], book: [uci], legalCount }
+  function classifyAll(a) {
+    var list = a.moves;
+    if (!list.length) return {};
+    var bestScore = list[0].score;
+    for (var i = 1; i < list.length; i++) if (list[i].score > bestScore) bestScore = list[i].score;
+    var wpBest = winProb(bestScore);
+    var sorted = list.slice().sort(function (x, y) { return y.score - x.score; });
+    var second = sorted.length > 1 ? sorted[1].score : null;
+    var out = {};
+    for (i = 0; i < list.length; i++) {
+      var mv = list[i];
+      var wp = winProb(mv.score);
+      var loss = Math.max(0, wpBest - wp);
+      // a slower forced mate is still essentially best
+      if (bestScore > MATE_BOUND && mv.score > MATE_BOUND) loss = Math.min(loss, 0.004 * (mateIn(mv.score) - mateIn(bestScore)));
+      var isTop = mv.score >= bestScore;
+      var cpDiff = Math.min(2000, scoreToCp(bestScore) - scoreToCp(mv.score));
+      var cat;
+      if (a.legalCount === 1) cat = 'forced';
+      else if (a.book && a.book.indexOf(mv.uci) >= 0) cat = 'book';
+      else if (mv.sac && loss <= 0.02 && wp >= 0.5 && wpBest < 0.97 && !(mv.score > MATE_BOUND && bestScore > MATE_BOUND && mateIn(mv.score) <= 1 && false)) cat = 'brilliant';
+      else if (isTop && second !== null && !mv.recapture && !mv.free && wpBest - winProb(second) >= 0.12 && wpBest >= 0.3 && wpBest < 0.985) cat = 'great';
+      else if (mv.trap && loss <= 0.05) cat = 'tricky';
+      // win chance flattens out in won/lost positions, so "best" and "excellent" also need the raw eval to be close
+      else if (isTop || (loss <= 0.0025 && cpDiff <= 20)) cat = 'best';
+      else if (loss <= 0.02 && cpDiff < 250) cat = 'excellent';
+      else if (loss <= 0.05) cat = 'good';
+      else if (loss >= 0.1 && wpBest >= 0.75 && wp >= 0.4) cat = 'miss';
+      else if (loss <= 0.1) cat = 'inaccuracy';
+      else if (loss <= 0.2) cat = 'mistake';
+      else cat = 'blunder';
+      out[mv.uci] = { cat: cat, loss: loss, wp: wp, wpBest: wpBest };
+    }
+    return out;
+  }
+
+  function accuracyFromLoss(loss) {
+    var l = loss * 100;
+    var acc = 103.1668 * Math.exp(-0.04354 * l) - 3.1669;
+    return Math.max(0, Math.min(100, acc));
+  }
+
+  // ---------- opening book (small, for "book" moves and engine variety) ----------
+  var BOOK_LINES = [
+    'e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f8e7 f1e1 b7b5 a4b3 d7d6',
+    'e2e4 e7e5 g1f3 b8c6 f1b5 g8f6 e1g1 f6e4 d2d4 e4d6',
+    'e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 c2c3 g8f6 d2d4 e5d4',
+    'e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 d2d3 f8c5 c2c3 d7d6',
+    'e2e4 e7e5 g1f3 b8c6 d2d4 e5d4 f3d4 g8f6 d4c6 b7c6',
+    'e2e4 e7e5 g1f3 g8f6 f3e5 d7d6 e5f3 f6e4 d2d4 d6d5',
+    'e2e4 e7e5 b1c3 g8f6 g1f3 b8c6',
+    'e2e4 e7e5 f2f4 e5f4 g1f3 g7g5',
+    'e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6 c1e3 e7e5',
+    'e2e4 c7c5 g1f3 b8c6 d2d4 c5d4 f3d4 g8f6 b1c3 e7e5',
+    'e2e4 c7c5 g1f3 e7e6 d2d4 c5d4 f3d4 a7a6',
+    'e2e4 c7c5 b1c3 b8c6 g2g3 g7g6 f1g2 f8g7',
+    'e2e4 c7c5 c2c3 g8f6 e4e5 f6d5 d2d4 c5d4',
+    'e2e4 e7e6 d2d4 d7d5 b1c3 g8f6 c1g5 f8e7 e4e5 f6d7',
+    'e2e4 e7e6 d2d4 d7d5 e4e5 c7c5 c2c3 b8c6',
+    'e2e4 c7c6 d2d4 d7d5 b1c3 d5e4 c3e4 c8f5 e4g3 f5g6',
+    'e2e4 c7c6 d2d4 d7d5 e4e5 c8f5 g1f3 e7e6',
+    'e2e4 d7d5 e4d5 d8d5 b1c3 d5a5 d2d4 g8f6',
+    'e2e4 g7g6 d2d4 f8g7 b1c3 d7d6',
+    'e2e4 d7d6 d2d4 g8f6 b1c3 g7g6',
+    'd2d4 d7d5 c2c4 e7e6 b1c3 g8f6 c1g5 f8e7 e2e3 e8g8',
+    'd2d4 d7d5 c2c4 c7c6 g1f3 g8f6 b1c3 d5c4 a2a4 c8f5',
+    'd2d4 d7d5 c2c4 d5c4 g1f3 g8f6 e2e3 e7e6 f1c4 c7c5',
+    'd2d4 d7d5 g1f3 g8f6 c1f4 e7e6 e2e3 c7c5',
+    'd2d4 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6 g1f3 e8g8 f1e2 e7e5',
+    'd2d4 g8f6 c2c4 e7e6 b1c3 f8b4 e2e3 e8g8 f1d3 d7d5',
+    'd2d4 g8f6 c2c4 e7e6 g1f3 b7b6 g2g3 c8b7 f1g2 f8e7',
+    'd2d4 g8f6 c2c4 c7c5 d4d5 e7e6 b1c3 e6d5 c4d5 d7d6',
+    'd2d4 g8f6 c2c4 e7e6 g2g3 d7d5 f1g2 f8e7',
+    'd2d4 f7f5 g2g3 g8f6 f1g2 g7g6',
+    'c2c4 e7e5 b1c3 g8f6 g1f3 b8c6 g2g3 d7d5',
+    'c2c4 g8f6 b1c3 e7e6 e2e4 d7d5',
+    'c2c4 c7c5 g1f3 b8c6 b1c3 g7g6',
+    'g1f3 d7d5 g2g3 g8f6 f1g2 c7c6 e1g1 c8g4',
+    'g1f3 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6',
+    'e2e4 e7e5 g1f3 d7d6 d2d4 g8f6 b1c3 b8d7',
+    'e2e4 b8c6 d2d4 d7d5 b1c3 d5e4',
+    'b2b3 e7e5 c1b2 b8c6 e2e3 g8f6',
+    'g2g3 d7d5 f1g2 g8f6 g1f3 c7c6'
+  ];
+  var BOOK = null;
+  function buildBook() {
+    BOOK = {};
+    var p = new Pos();
+    for (var i = 0; i < BOOK_LINES.length; i++) {
+      p.load(START_FEN);
+      var mv = BOOK_LINES[i].split(' ');
+      for (var j = 0; j < mv.length; j++) {
+        var k = p.key();
+        var m = p.findUci(mv[j]);
+        if (!m) break;
+        if (!BOOK[k]) BOOK[k] = [];
+        if (BOOK[k].indexOf(mv[j]) < 0) BOOK[k].push(mv[j]);
+        p.make(m);
+      }
+    }
+  }
+  function bookMoves(pos) { if (!BOOK) buildBook(); return (BOOK[pos.key()] || []).slice(); }
+
+  // ---------- game helpers ----------
+  function buildPos(startFen, moves) {
+    var p = new Pos().load(startFen || START_FEN);
+    for (var i = 0; i < moves.length; i++) {
+      var m = p.findUci(moves[i]);
+      if (!m) throw new Error('illegal move in history: ' + moves[i]);
+      p.make(m);
+    }
+    return p;
+  }
+
+  // ---------- full position analysis (used for classification + "every move") ----------
+  function analyze(startFen, moves, timeMs, lastMoveUci) {
+    var pos = buildPos(startFen, moves);
+    var legal = pos.legalMoves();
+    var res = { fen: pos.fen(), side: pos.side, legalCount: legal.length, moves: [], depth: 0, book: bookMoves(pos), bestPv: [], evalScore: 0 };
+    if (!legal.length) {
+      res.terminal = pos.inCheck() ? 'mate' : 'stalemate';
+      res.evalScore = pos.inCheck() ? -MATE : 0;
+      return res;
+    }
+    var t0 = now();
+    var mainBudget = timeMs * 0.72;
+    var sa = searchAll(pos, mainBudget, 64, 2);
+    res.depth = sa.depth;
+    var lastTo = lastMoveUci ? nameSq(lastMoveUci.slice(2, 4)) : -1;
+    var lastWasCapture = false;
+    if (moves.length) {
+      // was the previous move a capture? (for "recapture" exclusion of great moves)
+      var prev = buildPos(startFen, moves.slice(0, -1));
+      var pm = prev.findUci(moves[moves.length - 1]);
+      lastWasCapture = !!(pm && ((pm >>> 17) & F_CAP));
+    }
+    var threatBefore = 0;
+    pos.makeNull(); threatBefore = pos.maxThreat(); pos.unmakeNull();
+    for (var i = 0; i < sa.list.length; i++) {
+      var r = sa.list[i], m = r.m, fl = m >>> 17, to = (m >> 7) & 127;
+      var captured = (fl & F_EP) ? 100 : ((fl & F_CAP) ? SEEV[pos.b[to] & 7] : 0);
+      var san = pos.san(m, legal);
+      pos.make(m);
+      // material the opponent can now win by capturing, beyond what was already loose
+      var threatAfter = pos.maxThreat();
+      var givesMate = pos.inCheck() && pos.legalMoves().length === 0;
+      pos.unmake();
+      var promoGain = ((m >> 14) & 7) ? SEEV[(m >> 14) & 7] - 100 : 0;
+      var sac = !givesMate && (threatAfter - captured - promoGain) >= 200 && threatAfter >= threatBefore + 150;
+      // grabbing loose material is never "great", it's just taking what was offered
+      var free = !!(fl & F_CAP) && !(fl & F_EP) && seeCapture(pos, m) >= 200;
+      res.moves.push({
+        uci: moveUci(m), san: san, score: r.score, cp: scoreToCp(r.score), mate: mateIn(r.score),
+        sac: sac, trap: null, capture: !!(fl & F_CAP), free: free,
+        recapture: !!(fl & F_CAP) && lastWasCapture && to === lastTo
+      });
+    }
+    // best line
+    var bestM = sa.list[0].m;
+    res.bestPv = pvFromTT(pos, bestM, 10).map(moveUci);
+    res.evalScore = sa.list[0].score;
+
+    // tricky: for decent moves, look for a tempting reply that actually loses for the opponent
+    var bestScore = sa.list[0].score;
+    var trapDepth = Math.max(1, Math.min(sa.depth - 2, 6));
+    for (i = 0; i < res.moves.length; i++) {
+      if (now() - t0 > timeMs * 1.15) break;
+      var mv = res.moves[i];
+      var loss = winProb(bestScore) - winProb(mv.score);
+      if (loss > 0.05 || Math.abs(mv.score) > MATE_BOUND) continue;
+      var trap = findTrap(pos, sa.list[i].m, mv.score, trapDepth, Math.max(60, timeMs * 0.06));
+      if (trap) mv.trap = trap;
+    }
+    return res;
+  }
+
+  // after our move m (scored 'ours' from our side), does the opponent have a natural looking reply
+  // that looks good at a glance (shallow) but is actually a big mistake for them?
+  function findTrap(pos, m, ours, depth, budget) {
+    var us = pos.side;
+    pos.make(m);
+    var replies = pos.legalMoves();
+    if (replies.length < 2) { pos.unmake(); return null; }
+    // shallow look (1 ply + captures), from the opponent's side
+    var shallow = [];
+    resetSearch(budget * 0.4);
+    for (var i = 0; i < replies.length; i++) {
+      pos.make(replies[i]);
+      var s = -qsearch(pos, -INF, INF, 2);
+      pos.unmake();
+      shallow.push({ m: replies[i], s: s });
+    }
+    S.stop = false;
+    shallow.sort(function (a, b) { return b.s - a.s; });
+    var oppBest = -ours; // opponent's real best value
+    var found = null;
+    // check the top couple of tempting replies
+    for (var k = 0; k < Math.min(2, shallow.length); k++) {
+      var t = shallow[k];
+      // it has to look like it gains something for them
+      if (t.s < oppBest + 80) continue;
+      resetSearch(budget);
+      pos.make(t.m);
+      var deep = -search(pos, depth, -INF, INF, 2, true);
+      pos.unmake();
+      if (S.stop) { S.stop = false; continue; }
+      var drop = winProb(oppBest) - winProb(deep);
+      if (drop >= 0.18 && t.s - deep >= 150) {
+        found = { reply: moveUci(t.m), replySan: pos.san(t.m, replies), looks: scoreToCp(t.s), is: scoreToCp(deep) };
+        break;
+      }
+    }
+    pos.unmake();
+    return found;
+  }
+
+  // ---------- strength model (elo -> how the engine picks moves) ----------
+  function strength(elo) {
+    elo = Math.max(0, Math.min(10000, elo));
+    if (elo < 2000) {
+      var x = elo / 2000;
+      return {
+        mode: 'human',
+        depth: Math.max(1, Math.min(6, 1 + Math.floor(elo / 330))),
+        time: 250 + elo * 0.35,
+        noise: 650 * Math.pow(1 - x, 2.2) + 6,
+        blunder: elo < 1400 ? 0.4 * Math.pow(1 - elo / 1400, 1.6) : 0,
+        book: elo >= 500 ? Math.min(1, elo / 1500) : 0
+      };
+    }
+    var time = elo <= 3000 ? 450 + (elo - 2000) * 1.55 : 2000 + (elo - 3000) * (4000 / 7000);
+    var depth = elo < 2800 ? 7 + Math.floor((elo - 2000) / 110) : 64;
+    return { mode: 'full', depth: depth, time: time, noise: 0, blunder: 0, book: 1 };
+  }
+
+  function gauss() {
+    var u = 0, v = 0;
+    while (u === 0) u = Math.random();
+    while (v === 0) v = Math.random();
+    return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+  }
+
+  function think(startFen, moves, elo) {
+    var pos = buildPos(startFen, moves);
+    var legal = pos.legalMoves();
+    if (!legal.length) return null;
+    var st = strength(elo);
+    var t0 = now();
+    if (legal.length === 1) return { uci: moveUci(legal[0]), score: 0, depth: 0, nodes: 0, ms: 0 };
+    var bm = bookMoves(pos);
+    if (bm.length && Math.random() < st.book) {
+      return { uci: bm[Math.floor(Math.random() * bm.length)], score: 0, depth: 0, nodes: 0, book: true, ms: now() - t0 };
+    }
+    if (st.mode === 'full') {
+      var r = bestMove(pos, st.time, st.depth);
+      return { uci: moveUci(r.move), score: r.score, depth: r.depth, nodes: r.nodes, pv: r.pv.map(moveUci), ms: now() - t0 };
+    }
+    if (Math.random() < st.blunder) {
+      var rm = legal[Math.floor(Math.random() * legal.length)];
+      return { uci: moveUci(rm), score: 0, depth: 0, nodes: 0, ms: now() - t0 };
+    }
+    var sa = searchAll(pos, st.time, st.depth, 1);
+    var bestIdx = 0, bestVal = -Infinity;
+    for (var i = 0; i < sa.list.length; i++) {
+      var v = sa.list[i].score;
+      if (Math.abs(v) < MATE_BOUND) v += gauss() * st.noise;
+      else v += gauss() * st.noise * 0.5;
+      if (v > bestVal) { bestVal = v; bestIdx = i; }
+    }
+    var ch = sa.list[bestIdx];
+    return { uci: moveUci(ch.m), score: ch.score, depth: sa.depth, nodes: S.nodes, ms: now() - t0 };
+  }
+
+  // ---------- perft (for testing) ----------
+  function perft(pos, depth) {
+    if (depth === 0) return 1;
+    var arr = new Int32Array(256), n = pos.gen(arr, 0, false), c = 0, us = pos.side;
+    for (var i = 0; i < n; i++) {
+      pos.make(arr[i]);
+      if (!pos.attacked(pos.king[us], us ^ 1)) c += perft(pos, depth - 1);
+      pos.unmake();
+    }
+    return c;
+  }
+
+  var api = {
+    START_FEN: START_FEN, Pos: Pos, moveUci: moveUci, sqName: sqName, nameSq: nameSq, to64: to64,
+    buildPos: buildPos, analyze: analyze, think: think, perft: perft, classifyAll: classifyAll,
+    winProb: winProb, scoreToCp: scoreToCp, mateIn: mateIn, accuracyFromLoss: accuracyFromLoss,
+    CATEGORIES: CATEGORIES, strength: strength, bookMoves: bookMoves, ttClear: ttClear,
+    MATE: MATE, MATE_BOUND: MATE_BOUND,
+    F_CAP: F_CAP, F_EP: F_EP, F_CASTLE: F_CASTLE, F_PROMO: F_PROMO
+  };
+
+  if (asWorker) {
+    self.onmessage = function (e) {
+      var d = e.data;
+      try {
+        var out;
+        if (d.cmd === 'think') out = think(d.startFen, d.moves, d.elo);
+        else if (d.cmd === 'analyze') out = analyze(d.startFen, d.moves, d.timeMs, d.lastMove);
+        else if (d.cmd === 'clear') { ttClear(); out = true; }
+        self.postMessage({ id: d.id, ok: true, result: out });
+      } catch (err) {
+        self.postMessage({ id: d.id, ok: false, error: String(err && err.message || err) });
+      }
+    };
+  }
+  return api;
+}
+if (typeof window !== 'undefined') window.GKChessCore = GKChessCore;
+if (typeof module !== 'undefined') module.exports = GKChessCore;
