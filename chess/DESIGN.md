@@ -35,6 +35,9 @@ Dial: ENERGY 3 / RHYTHM 4 / MOTION 2
 | best-move arrow when looking back | a non-best move is only useful if you can see what was better. |
 | win-chance graph in review | shows where the game turned; the coloured dots are the moves that turned it. |
 | one-grade engine mode | makes the grades something you play against, not just read: a blunders-only engine to practise punishing, a tricky-only one to practise spotting traps. |
+| built-in ai (webllm) | the models run in the page itself, so playing against an ai needs no other app. loaded only when an ai option is opened. |
+| anything goes for every game type | illegal play is the point of the mode, so you get to do it too, not only the ais. |
+| dashed outline on hover (anything goes) | shows where a picked piece can land illegally without covering the board in 60 markers. |
 | local ai vs local ai | lets two small local models play while the grader keeps score: a way to watch how they actually play chess. |
 | diamond badges for illegal grades | illegal moves need their own grades, and a different silhouette (diamond, not circle) means they can't be mistaken for legal ones even without colour. |
 | "what the ais said" log | shows each model's raw answer, retries and illegal moves, so a grade is never a mystery. |
@@ -118,8 +121,9 @@ neighbouring grades and takes the move closest to the asked-for win-chance loss 
 
 **illegal grades ("anything goes" ai games).** an illegal move is compared with the best legal move in the same
 position: d = win chance after it (from the grading of the next position) minus win chance after the best legal move.
-regicide if it takes a king, friendly fire if it takes its own piece, else rilliant d >= 10%, i-tricky 2% to 10%,
-i-good -5% to 2%, i-mistake -20% to -5%, i-blunder below -20%. a legal move that takes a king left hanging by an
+regicide if it takes a king, friendly fire if it takes its own piece, else rilliant d >= 10%, i-tricky 2% to 10%
+(or 2.5+ pawns gained), i-blunder below -20% (or 8+ pawns lost), i-mistake -20% to -5% (or 2.5+ pawns lost),
+otherwise i-good. the pawn counts matter in positions that are already won or lost, where win chance can't move. a legal move that takes a king left hanging by an
 illegal one is also regicide.
 
 **local ai turns.** each model gets the game so far, the fen, and (optionally) its legal moves, and must answer in
@@ -135,6 +139,9 @@ accuracy per move = `103.1668 * e^(-0.04354 * loss%) - 3.1669`, averaged per sid
 - **engine:** thinking = "thinking" next to its name and in the status line; error = message + "try again".
   in one-grade mode its name shows the mode ("blunders only") instead of a number.
 - **every move:** while only the quick pass is in, the header says "quick look, refining".
+- **built-in ai:** "looking...", then how many models fit and how many are already downloaded, or why it can't run
+  (no webgpu, no usable graphics card). while a model loads the status shows a percentage and says the first load
+  downloads it. running out of graphics memory says so and suggests a smaller model.
 - **local ai:** server rows say how many models each server has and how many are in the 4b to 16b range, or why it
   couldn't be reached; models outside the range are listed but disabled. while a model thinks, the status counts
   seconds. if a server stops answering, the game pauses with the reason and "try again" / "check the setup". a saved

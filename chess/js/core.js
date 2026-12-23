@@ -1064,13 +1064,15 @@ function GKChessCore(asWorker) {
   var ILLEGAL = ['rilliant', 'i-tricky', 'i-good', 'i-mistake', 'i-blunder', 'friendly-fire', 'regicide'];
   function classifyIllegal(bestLegal, after, ownCapture, kingCapture) {
     var wb = winProb(bestLegal), wa = winProb(after), d = wa - wb, cat;
+    // win chance flattens out in won/lost positions, so big swings in raw eval still count
+    var cpd = scoreToCp(after) - scoreToCp(bestLegal);
     if (kingCapture) cat = 'regicide';
     else if (ownCapture) cat = 'friendly-fire';
     else if (d >= 0.10) cat = 'rilliant';
-    else if (d >= 0.02) cat = 'i-tricky';
-    else if (d > -0.05) cat = 'i-good';
-    else if (d >= -0.20) cat = 'i-mistake';
-    else cat = 'i-blunder';
+    else if (d >= 0.02 || cpd >= 250) cat = 'i-tricky';
+    else if (d < -0.20 || cpd <= -800) cat = 'i-blunder';
+    else if (d < -0.05 || cpd <= -250) cat = 'i-mistake';
+    else cat = 'i-good';
     return { cat: cat, loss: Math.max(0, -d), gain: Math.max(0, d), wp: wa, wpBest: wb };
   }
 
@@ -1251,6 +1253,8 @@ function GKChessCore(asWorker) {
   var STYLE_AIM = { excellent: 0.01, good: 0.035, inaccuracy: 0.075, mistake: 0.15, miss: 0.15, blunder: 1 };
   function pickStyled(a, style) {
     if (!a.moves.length) return null;
+    // a king left hanging by an illegal move gets taken whatever the style
+    for (var k = 0; k < a.moves.length; k++) if (a.moves[k].kingCapture) return { uci: a.moves[k].uci, got: 'regicide' };
     // book moves would hide what a move really is, so the style ignores the book
     var cl = classifyAll({ moves: a.moves, book: [], legalCount: a.legalCount });
     var chain = STYLE_CHAIN[style] || [style];
@@ -1351,6 +1355,8 @@ function GKChessCore(asWorker) {
     var st = strength(elo);
     var t0 = now();
     if (legal.length === 1) return { uci: moveUci(legal[0]), score: 0, depth: 0, nodes: 0, ms: 0 };
+    // after an illegal move a king can be left hanging: take it
+    for (var ki = 0; ki < legal.length; ki++) if ((pos.b[(legal[ki] >> 7) & 127] & 7) === KING) return { uci: moveUci(legal[ki]), score: MATE, depth: 0, nodes: 0, ms: 0 };
     var bm = bookMoves(pos);
     if (bm.length && Math.random() < st.book) {
       return { uci: bm[Math.floor(Math.random() * bm.length)], score: 0, depth: 0, nodes: 0, book: true, ms: now() - t0 };

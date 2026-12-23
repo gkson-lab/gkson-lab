@@ -24,12 +24,17 @@ open `chess/index.html` in a browser. that's it. (serving the folder with any st
 - **one-grade mode.** instead of a strength, the engine can play only one kind of move: brilliants only, tricky only,
   blunders only, or any of the ten grades. it grades all its moves each turn and plays that grade when one exists,
   otherwise the nearest it can find (for blunders only, the worst move on the board).
-- **local ai vs local ai.** two language models running on your computer (any 4b to 16b model, through ollama or
-  lm studio or anything with an openai-style api) play each other while gk engine grades every move. the page only
-  talks to localhost. setup steps are in the new-game dialog under "how to connect". two rule sets:
-  - **legal only**: a model's answer that isn't a legal move is asked again (3 tries), then a random legal move is
-    played for it and counted.
-  - **anything goes**: illegal moves are played on the board and graded on their own scale, with diamond badges:
+- **three game types:** you vs gk engine, you vs ai, and ai vs ai.
+- **built-in ai.** language models from 4b to 16b (qwen3, llama 3.1, mistral, gemma 2 and more) run inside the
+  browser on your graphics card through webgpu (webllm, bundled in `vendor/`). nothing to install. the first time you
+  pick a model the browser downloads it once (a few gb, from hugging face) and keeps it, so after that it works
+  offline. needs an up-to-date chrome or edge with webgpu. ollama, lm studio or any openai-style local server still
+  work too, under "other ways" in the new-game dialog.
+- **two rule sets, for every game type:**
+  - **legal only**: normal chess. an ai answer that isn't a legal move is asked again (3 tries), then a random legal
+    move is played for it and counted.
+  - **anything goes**: illegal moves count, yours included: drag a piece to any square. illegal moves are played on
+    the board and graded on their own scale, with diamond badges:
     **rilliant** (illegal and 10%+ better than the best legal move), **i-tricky** (2 to 10% better), **i-good**
     (about the same), **i-mistake** (5 to 20% worse), **i-blunder** (20%+ worse), **friendly fire** (takes its own
     piece) and **regicide** (takes the king, which ends the game).
@@ -48,5 +53,7 @@ load them; the json export keeps everything.
 ## credits
 
 - pieces: "cburnett" set by Colin M.L. Burnett, GPLv2+ (via lichess). see `pieces/LICENSE.md`.
+- built-in ai: WebLLM by the MLC team, Apache 2.0. see `vendor/web-llm/NOTICE.md`. model weights are downloaded
+  from hugging face on first use and each model has its own license.
 - fonts: instrument serif and recursive, SIL open font license (`fonts/`).
 - evaluation tables: PeSTO by Ronald Friederich.

@@ -112,8 +112,19 @@
 
       <div class="seg mode-seg" role="radiogroup" aria-label="game type">
         <label><input type="radio" name="mode" value="engine" checked><span>you vs gk engine</span></label>
-        <label><input type="radio" name="mode" value="ai"><span>local ai vs local ai</span></label>
+        <label><input type="radio" name="mode" value="vsai"><span>you vs ai</span></label>
+        <label><input type="radio" name="mode" value="ai"><span>ai vs ai</span></label>
       </div>
+
+      <fieldset class="field">
+        <legend>rules</legend>
+        <div class="seg" role="radiogroup" aria-label="rules">
+          <label><input type="radio" name="airules" value="legal" checked><span>legal only</span></label>
+          <label><input type="radio" name="airules" value="any"><span>anything goes</span></label>
+        </div>
+        <p class="help" id="rules-help"></p>
+        <ul class="ill-legend" id="ill-legend" hidden aria-label="illegal move grades"></ul>
+      </fieldset>
 
       <div id="engine-fields" class="fields">
       <fieldset class="field">
@@ -147,6 +158,9 @@
         <p class="help" id="elo-help">low numbers play like a person who's learning: shallow, noisy, sometimes careless. from about 2600 up it plays at full strength and the number buys it more thinking time per move. it's a dial, not a fide rating.</p>
       </fieldset>
 
+      </div>
+
+      <div id="color-fields" class="fields">
       <fieldset class="field">
         <legend>you play</legend>
         <div class="seg" role="radiogroup">
@@ -158,58 +172,48 @@
       </div>
 
       <div id="ai-fields" class="fields" hidden>
-        <p class="help">two language models running on this computer play each other. any model from 4b to 16b parameters
-          works, served by ollama or lm studio (or anything with an openai-style api). the page only talks to localhost.</p>
-
         <fieldset class="field">
-          <legend>servers on this computer</legend>
-          <div class="servers" id="servers"></div>
-          <div><button type="button" class="btn" id="ai-scan">look again</button></div>
-          <details class="howto" id="howto">
-            <summary>how to connect ollama or lm studio</summary>
-            <div class="howto-body">
+          <legend>ai models</legend>
+          <div class="builtin" id="builtin">
+            <div class="server-top"><span class="server-name">built in</span><span class="server-state" id="builtin-state">looking...</span></div>
+            <p class="help">runs inside this browser on your graphics card. nothing to install. the first time you use a model it
+              downloads once (a few gb, from hugging face), then it's saved in the browser and works offline.</p>
+          </div>
+          <details class="howto" id="others">
+            <summary>other ways: ollama or lm studio</summary>
+            <div class="servers" id="servers"></div>
+            <div><button type="button" class="btn" id="ai-scan">look again</button></div>
+            <div class="howto-body" id="howto">
               <p><strong>ollama</strong>: install it from ollama.com, pull a model or two in the 4b to 16b range, for example:</p>
               <pre>ollama pull gemma3:4b
 ollama pull qwen3:8b
-ollama pull llama3.1:8b
-ollama pull gemma3:12b
 ollama pull phi4:14b</pre>
-              <p>then let this page talk to it. browsers send a page's address with every request, and ollama only answers
-                addresses it trusts, so set <code>OLLAMA_ORIGINS</code> and restart ollama:</p>
-              <p class="os">windows (powershell or cmd), then quit ollama from the tray and start it again:</p>
+              <p>then let this page talk to it and restart ollama:</p>
+              <p class="os">windows, then quit ollama from the tray and start it again:</p>
               <pre>setx OLLAMA_ORIGINS "<span class="origin">*</span>"</pre>
               <p class="os">macos, then quit and reopen the ollama app:</p>
               <pre>launchctl setenv OLLAMA_ORIGINS "<span class="origin">*</span>"</pre>
               <p class="os">linux:</p>
               <pre>OLLAMA_ORIGINS="<span class="origin">*</span>" ollama serve</pre>
               <p><strong>lm studio</strong>: load a model, open the developer tab, start the server (port 1234) and turn on
-                <em>enable cors</em> in its settings.</p>
-              <p>chrome may ask to let this page reach devices on your local network the first time. say yes, it's your own computer.</p>
+                <em>enable cors</em>.</p>
             </div>
           </details>
         </fieldset>
 
-        <fieldset class="field">
-          <legend>white</legend>
+        <fieldset class="field" id="ai-w-field">
+          <legend id="ai-w-legend">white</legend>
           <select class="select" id="ai-w" aria-label="white model"></select>
         </fieldset>
-        <fieldset class="field">
+        <fieldset class="field" id="ai-b-field">
           <legend>black</legend>
           <select class="select" id="ai-b" aria-label="black model"></select>
         </fieldset>
+        <p class="help" id="ai-pick-note"></p>
+        <label class="check"><input type="checkbox" id="ai-legal" checked><span>show the ai its list of legal moves</span></label>
 
-        <fieldset class="field">
-          <legend>rules</legend>
-          <div class="seg" role="radiogroup" aria-label="rules">
-            <label><input type="radio" name="airules" value="legal" checked><span>legal only</span></label>
-            <label><input type="radio" name="airules" value="any"><span>anything goes</span></label>
-          </div>
-          <p class="help" id="rules-help"></p>
-          <ul class="ill-legend" id="ill-legend" hidden aria-label="illegal move grades"></ul>
-          <label class="check"><input type="checkbox" id="ai-legal" checked><span>show them the list of legal moves</span></label>
-        </fieldset>
 
-        <fieldset class="field">
+        <fieldset class="field" id="ai-delay-field">
           <legend>pause between moves</legend>
           <div class="seg" role="radiogroup">
             <label><input type="radio" name="aidelay" value="0" checked><span>none</span></label>

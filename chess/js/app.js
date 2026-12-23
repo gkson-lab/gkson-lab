@@ -151,7 +151,11 @@
   function analysisAt(ply) { return haveAnalysis(ply) ? S.analyses[ply].data : null; }
   function isOver() { return S.game && S.game.result !== '*'; }
   function turn() { return S.live.side === 0 ? 'w' : 'b'; }
-  function isAI(g) { return !!(g && g.mode === 'ai'); }
+  function isAI(g) { return !!(g && g.mode === 'ai'); } // ai vs ai: nobody human at the board
+  function hasAI(g) { return !!(g && (g.mode === 'ai' || g.mode === 'vsai')); }
+  function aiSide(g, c) { return !!g && (g.mode === 'ai' || (g.mode === 'vsai' && c !== g.player)); }
+  function rulesOf(g) { return (g && (g.rules || g.aiRules)) || 'legal'; }
+  function anything(g) { return rulesOf(g) === 'any'; }
   function playersTurn() { return S.game && !isAI(S.game) && !isOver() && turn() === S.game.player; }
   function atLive() { return S.view === S.game.moves.length; }
   function canPlay() { return playersTurn() && atLive() && !S.thinking; }
@@ -181,7 +185,7 @@
   function engineSetting(g) { return g.style ? STYLE_NAME[g.style] : String(g.elo); }
   // who is playing a colour, as plain text
   function sideName(g, c) {
-    if (isAI(g)) return g.ai[c].model;
+    if (aiSide(g, c)) return g.ai[c].model;
     return c === g.player ? 'you' : engineName() + ' (' + engineSetting(g) + ')';
   }
   function moverName(g, mv) {
@@ -192,9 +196,10 @@
   function sides(g) {
     if (isAI(g)) return { a: 'w', b: 'b', aName: g.ai.w.model, bName: g.ai.b.model, aShort: 'white', bShort: 'black' };
     var you = g.player, eng = you === 'w' ? 'b' : 'w';
+    if (g.mode === 'vsai') return { a: you, b: eng, aName: 'you', bName: g.ai[eng].model, aShort: 'you', bShort: 'ai' };
     return { a: you, b: eng, aName: 'you', bName: engineName(), aShort: 'you', bShort: 'engine' };
   }
-  function aiRulesName(g) { return g.aiRules === 'any' ? 'anything goes' : 'legal only'; }
+  function aiRulesName(g) { return anything(g) ? 'anything goes' : 'legal only'; }
   function colorName(c) { return c === 'w' ? 'white' : 'black'; }
 
   // ---------- new game / restore ----------
@@ -211,10 +216,16 @@
     S.hint = null; S.preview = null; S.pinned = null; S.catFilter = null;
     S.thinking = false; S.engineError = null; S.anaError = null;
     S.aiPaused = false; S.aiError = null; S.aiLog = [];
-    if (opts.mode === 'ai') {
-      S.game.mode = 'ai'; S.game.player = null; S.game.ai = opts.ai; S.game.aiRules = opts.aiRules;
-      S.game.aiShowLegal = opts.aiShowLegal; S.game.aiDelay = opts.aiDelay;
-      S.flipped = false;
+    S.game.mode = opts.mode || 'engine';
+    S.game.rules = opts.rules || 'legal';
+    if (opts.mode === 'ai' || opts.mode === 'vsai') {
+      S.game.ai = opts.ai; S.game.aiShowLegal = opts.aiShowLegal; S.game.aiDelay = opts.aiDelay || 0;
+      if (opts.mode === 'ai') { S.game.player = null; S.flipped = false; }
+      else {
+        // you vs ai: the ai takes whichever colour you didn't
+        var aiCol = player === 'w' ? 'b' : 'w', one = opts.ai.w || opts.ai.b;
+        S.game.ai = {}; S.game.ai[aiCol] = one;
+      }
     }
     selectTab('moves');
     save(); render(); pump();
@@ -224,7 +235,7 @@
   // whoever moves next: the engine, a local ai, or nobody (your turn / game over)
   function nextTurn() {
     if (!S.game || isOver()) return;
-    if (isAI(S.game)) aiTurn();
+    if (hasAI(S.game)) { if (aiSide(S.game, turn())) aiTurn(); }
     else if (!playersTurn()) engineMove();
   }
 
@@ -237,7 +248,7 @@
     } catch (e) { S.game = null; return false; }
     S.view = g.moves.length; S.flipped = g.player === 'b';
     // a local ai game comes back paused: nothing should start asking servers by itself on page load
-    if (isAI(g) && !isOver()) S.aiPaused = true;
+    if (hasAI(g) && !isOver() && aiSide(g, turn())) S.aiPaused = true;
     render(); pump();
     nextTurn();
     return true;
@@ -348,12 +359,12 @@
   }
   function aiTurn() {
     var g = S.game;
-    if (!isAI(g) || isOver() || S.aiPaused || S.thinking) return;
+    if (!hasAI(g) || !aiSide(g, turn()) || isOver() || S.aiPaused || S.thinking) return;
     var color = turn(), side = g.ai[color], pos = S.live, token = ++aiToken;
     var lm = pos.legalMoves();
     var legal = lm.map(function (m) { return { uci: C.moveUci(m), san: (pos.b[(m >> 7) & 127] & 7) === 6 ? pos.longName(m & 127, (m >> 7) & 127, 0) : pos.san(m, lm) }; });
     var legalSan = legal.map(function (l) { return l.san; });
-    var anything = g.aiRules === 'any';
+    var anyRules = anything(g);
     var pgn = '';
     g.moves.forEach(function (m, i) { pgn += (i % 2 === 0 ? (i / 2 + 1) + '. ' : '') + m.san + ' '; });
     var messages = window.GKLLM.buildMessages({ color: color, pgn: pgn.trim(), fen: pos.fen(), legalSan: legalSan, showLegal: g.aiShowLegal, inCheck: pos.inCheck() });
@@ -375,12 +386,20 @@
         applyMove(uci, 'ai', false, info);
       }, wait);
     };
+    if (side.server === 'builtin') {
+      window.GKLLM.builtin.onProgress = function (model, r) {
+        if (token !== aiToken) return;
+        S.aiLoad = { model: model, p: r.progress || 0 };
+        renderStatus();
+      };
+    }
     (function attempt() {
       info.tries++;
       window.GKLLM.ask(side, messages, signal, { maxTokens: 1536 }).then(function (r) {
         if (token !== aiToken) return;
+        S.aiLoad = null;
         info.ms += r.ms; info.reply = window.GKLLM.stripThinking(r.text).slice(0, 300);
-        var got = anything ? window.GKLLM.parseAny(r.text, legal, resolve) : (function () { var l = window.GKLLM.parseMove(r.text, legal); return l ? { legal: l } : null; })();
+        var got = anyRules ? window.GKLLM.parseAny(r.text, legal, resolve) : (function () { var l = window.GKLLM.parseMove(r.text, legal); return l ? { legal: l } : null; })();
         var secs = (r.ms / 1000).toFixed(1) + 's';
         if (got && got.legal) {
           logAI(color, who + ' <q>' + esc(info.reply.slice(0, 60) || got.legal.san) + '</q> ' + secs);
@@ -396,7 +415,7 @@
         var saidTxt = window.GKLLM.said(r.text);
         info.bad.push(saidTxt || '(nothing)');
         if (info.tries < 3) {
-          logAI(color, who + ' <q>' + esc(saidTxt || '(no move in its answer)') + '</q> ' + secs + ' <span class="bad">' + (anything ? 'can\'t be played' : 'not legal') + ', asking again (' + (info.tries + 1) + '/3)</span>');
+          logAI(color, who + ' <q>' + esc(saidTxt || '(no move in its answer)') + '</q> ' + secs + ' <span class="bad">' + (anyRules ? 'can\'t be played' : 'not legal') + ', asking again (' + (info.tries + 1) + '/3)</span>');
           messages = messages.concat([{ role: 'assistant', content: r.text || '(empty)' }, { role: 'user', content: window.GKLLM.retryNote(saidTxt, legalSan, g.aiShowLegal) }]);
           render();
           attempt();
@@ -409,6 +428,7 @@
       }).catch(function (err) {
         if (token !== aiToken) return;
         if (err && err.name === 'AbortError') return;
+        S.aiLoad = null;
         S.thinking = false; S.aiPaused = true;
         if (aiTick) { clearInterval(aiTick); aiTick = null; }
         S.aiError = side.model + ': ' + (err && err.message || 'unknown error');
@@ -418,7 +438,7 @@
     })();
   }
   function pauseAI() {
-    if (!isAI(S.game) || isOver()) return;
+    if (!hasAI(S.game) || isOver()) return;
     if (S.aiPaused) { S.aiPaused = false; S.aiError = null; render(); aiTurn(); return; }
     S.aiPaused = true; S.thinking = false; stopAI(); render();
   }
@@ -426,6 +446,7 @@
   function takeBack() {
     if (!S.game || !S.game.moves.length) return;
     if (S.thinking) { engine.kill(); S.thinking = false; }
+    stopAI(); S.aiLoad = null; S.aiError = null; S.aiPaused = false;
     engineToken++;
     var mv = S.game.moves;
     // pop until it is the player's turn again (and at least one of the player's moves is gone)
@@ -588,12 +609,13 @@
     var last = S.view > 0 ? S.game.moves[S.view - 1] : null;
     var lu = last ? last.uci.replace('!', '') : '';
     var lf = last ? C.nameSq(lu.slice(0, 2)) : -1, lt = last ? C.nameSq(lu.slice(2, 4)) : -1;
-    var checkSq = pos.inCheck() ? pos.king[pos.side] : -1;
+    var checkSq = pos.hasKings() && pos.inCheck() ? pos.king[pos.side] : -1;
     var targets = {};
     if (S.selected >= 0) legalFrom(pos, S.selected).forEach(function (m) { targets[(m >> 7) & 127] = m; });
     var a = analysisAt(S.view);
     var cls = S.every && a && S.selected >= 0 ? C.classifyAll(a) : null;
     var play = canPlay();
+    var anyTargets = play && S.selected >= 0 && anything(S.game);
 
     for (var i = 0; i < 64; i++) {
       var sq = idxToSq(i), el = squares[i], p = pos.b[sq];
@@ -606,6 +628,7 @@
       if (p) c += ' has-piece';
       if (play && p && (p >> 3) === pos.side) c += ' can-pick';
       if (targets[sq] !== undefined) c += ' target';
+      else if (anyTargets && sq !== S.selected && !(p && (p & 7) === 6 && (p >> 3) === pos.side)) c += ' any-target';
       el.className = c;
       var html = '';
       var r = i >> 3, col = i & 7;
@@ -703,13 +726,22 @@
   function tryMove(from, to, dragged) {
     var pos = S.live;
     var ms = legalFrom(pos, from).filter(function (m) { return ((m >> 7) & 127) === to; });
+    if (!ms.length && anything(S.game)) {
+      // anything goes: any square your piece can physically land on
+      var f = pos.resolveForced(C.sqName(from) + C.sqName(to));
+      if (!f) return false;
+      var p = pos.b[from], r = to >> 4;
+      if ((p & 7) === 1 && (r === 7 || r === 0)) { showPromo(from, to, dragged, true); return true; }
+      applyMove('!' + f.uci, 'you', dragged);
+      return true;
+    }
     if (!ms.length) return false;
     if (ms.length > 1) { showPromo(from, to, dragged); return true; }
     applyMove(C.moveUci(ms[0]), 'you', dragged);
     return true;
   }
 
-  function showPromo(from, to, dragged) {
+  function showPromo(from, to, dragged, forced) {
     var side = S.live.side, i = sqToIdx(to), col = i & 7, top = (i >> 3) === 0;
     var pieces = [5, 4, 3, 2];
     promoEl.innerHTML = pieces.map(function (t) {
@@ -724,7 +756,7 @@
     promoEl.onclick = function (e) {
       var b = e.target.closest('button'); if (!b) return;
       promoEl.hidden = true;
-      applyMove(C.sqName(from) + C.sqName(to) + b.dataset.p, 'you', dragged);
+      applyMove((forced ? '!' : '') + C.sqName(from) + C.sqName(to) + b.dataset.p, 'you', dragged);
     };
     promoEl.onkeydown = function (e) { if (e.key === 'Escape') { promoEl.hidden = true; S.selected = -1; render(); } };
   }
@@ -820,7 +852,7 @@
     var pos = viewPos();
     var bottom = S.flipped ? 'b' : 'w', top = bottom === 'w' ? 'b' : 'w';
     var label = function (c) {
-      if (isAI(S.game)) {
+      if (aiSide(S.game, c)) {
         var sd = S.game.ai[c];
         var h2 = esc(sd.model) + ' <span class="elo-small">' + colorName(c) + (sd.size ? ' · ' + window.GKLLM.sizeLabel(sd.size) : '') + '</span>';
         if (S.thinking && turn() === c) h2 += ' <span class="thinking">thinking</span>';
@@ -1051,8 +1083,8 @@
       return '<tr><th class="cat-cell" scope="row">' + label + '</th><td class="n' + (a ? '' : ' zero') + '">' + a + '</td><td class="n' + (b ? '' : ' zero') + '">' + b + '</td></tr>';
     };
     var rows = ORDER.map(row).join('');
-    if (isAI(g)) {
-      if (g.aiRules === 'any') rows += ILL.map(row).join('');
+    if (anything(g)) rows += ILL.map(row).join('');
+    if (hasAI(g)) {
       rows += stat('bad answers', s[you].bad, s[eng].bad) + stat('random fallbacks', s[you].fallback, s[eng].fallback) +
         stat('avg answer time', s[you].asked ? (s[you].ms / s[you].asked / 1000).toFixed(1) + 's' : 0, s[eng].asked ? (s[eng].ms / s[eng].asked / 1000).toFixed(1) + 's' : 0);
     }
@@ -1073,7 +1105,7 @@
     if (g.result === '1/2-1/2') return { title: 'draw', cls: 'draw' };
     var winner = g.result === '1-0' ? 'w' : 'b';
     if (isAI(g)) return { title: g.ai[winner].model + ' wins', cls: 'decisive' };
-    return winner === g.player ? { title: 'you win', cls: 'win' } : { title: engineName() + ' wins', cls: 'loss' };
+    return winner === g.player ? { title: 'you win', cls: 'win' } : { title: (aiSide(g, winner) ? g.ai[winner].model : engineName()) + ' wins', cls: 'loss' };
   }
 
   function renderStatus() {
@@ -1081,10 +1113,11 @@
     if (isOver()) {
       var w = resultWords(g);
       t = '<strong>' + w.title + '</strong> by ' + g.reason + '.';
-    } else if (isAI(g)) {
+    } else if (hasAI(g) && aiSide(g, turn())) {
       var sd = g.ai[turn()];
       if (S.aiError) t = 'stopped: ' + esc(S.aiError) + '.';
       else if (S.aiPaused) t = '<strong>paused</strong>. press resume to carry on.';
+      else if (S.aiLoad) t = 'putting ' + esc(window.GKLLM.prettyBuiltin(S.aiLoad.model)) + ' on your graphics card: ' + Math.round(S.aiLoad.p * 100) + '%. the first time downloads it, after that it loads from the browser.';
       else if (S.thinking) t = esc(sd.model) + ' (' + colorName(turn()) + ') is thinking · ' + Math.floor((performance.now() - S.aiStart) / 1000) + 's.';
       else t = esc(sd.model) + ' (' + colorName(turn()) + ') to move.';
     } else if (S.engineError) t = 'the engine hit a problem: ' + esc(S.engineError) + '.';
@@ -1097,7 +1130,7 @@
 
   function renderResult() {
     var box = $('#result'), g = S.game;
-    if (isAI(g) && S.aiError && !isOver()) {
+    if (hasAI(g) && S.aiError && !isOver()) {
       box.hidden = false;
       box.innerHTML = '<p class="result-sub">' + esc(S.aiError) + '.</p><div class="result-actions"><button class="btn" type="button" id="ai-retry">try again</button><button class="btn btn-quiet" type="button" data-act="setup">check the setup</button></div>';
       return;
@@ -1125,8 +1158,9 @@
     if (b.dataset.act === 'setup') openNew();
     if (b.dataset.act === 'rematch') {
       var og = S.game;
-      if (isAI(og)) newGame({ mode: 'ai', depth: og.depth, ai: { w: og.ai.b, b: og.ai.w }, aiRules: og.aiRules, aiShowLegal: og.aiShowLegal, aiDelay: og.aiDelay });
-      else newGame({ elo: og.elo, color: og.player, depth: og.depth, style: og.style });
+      if (isAI(og)) newGame({ mode: 'ai', depth: og.depth, ai: { w: og.ai.b, b: og.ai.w }, rules: rulesOf(og), aiShowLegal: og.aiShowLegal, aiDelay: og.aiDelay });
+      else if (og.mode === 'vsai') newGame({ mode: 'vsai', color: og.player, depth: og.depth, ai: { w: og.ai[og.player === 'w' ? 'b' : 'w'] }, rules: rulesOf(og), aiShowLegal: og.aiShowLegal });
+      else newGame({ elo: og.elo, color: og.player, depth: og.depth, style: og.style, rules: rulesOf(og) });
     }
   });
 
@@ -1138,14 +1172,14 @@
     $('#nav-last').disabled = S.view >= n;
     var ai = isAI(g);
     $('#btn-undo').hidden = $('#btn-hint').hidden = $('#btn-resign').hidden = ai;
-    $('#btn-pause').hidden = !ai || isOver();
+    $('#btn-pause').hidden = !hasAI(g) || isOver() || !(ai || S.aiPaused || S.thinking);
     $('#btn-pause').textContent = S.aiPaused ? 'resume' : 'pause';
     $('#btn-undo').disabled = !g.moves.some(function (m) { return m.by === 'you'; });
     $('#btn-hint').disabled = !canPlay();
     $('#btn-resign').disabled = isOver() || !n;
     var log = $('#ailog');
-    log.hidden = !ai || !S.aiLog.length;
-    if (ai) $('#ailog-list').innerHTML = S.aiLog.map(function (l) { return '<li>' + l.html + '</li>'; }).join('');
+    log.hidden = !hasAI(g) || !S.aiLog.length;
+    if (hasAI(g)) $('#ailog-list').innerHTML = S.aiLog.map(function (l) { return '<li>' + l.html + '</li>'; }).join('');
     $('#sw-every').checked = S.every;
   }
 
@@ -1301,23 +1335,36 @@
     var opts = '<option value="">' + (aiModels.length ? 'pick a model' : 'no models found yet') + '</option>';
     aiModels.forEach(function (m, i) {
       var key = m.server + '|' + m.base + '|' + m.id;
+      var where = m.server === 'builtin' ? 'built in, ' + (m.cached ? 'downloaded' : 'downloads ~' + (Math.round(m.vramMB / 100) / 10) + ' gb once')
+        : m.server === 'ollama' ? 'ollama' : 'openai-style';
       opts += '<option value="' + esc(key) + '"' + (m.ok ? '' : ' disabled') + (key === chosen && m.ok ? ' selected' : '') + '>' +
-        esc(m.id) + ' · ' + window.GKLLM.sizeLabel(m.size) + (m.ok ? '' : ' (outside 4b to 16b)') + ' · ' + (m.server === 'ollama' ? 'ollama' : 'openai-style') + '</option>';
+        esc(m.label || m.id) + ' · ' + window.GKLLM.sizeLabel(m.size) + (m.ok ? '' : ' (outside 4b to 16b)') + ' · ' + where + '</option>';
     });
     sel.innerHTML = opts;
   }
+  var builtinState = null;
   function scanServers() {
     var token = ++aiScanToken;
     renderServers(null);
-    Promise.all(aiCfg.servers.map(function (sv) { return window.GKLLM.probe(sv); })).then(function (states) {
+    $('#builtin-state').textContent = 'looking...';
+    $('#builtin-state').className = 'server-state';
+    Promise.all([window.GKLLM.probeBuiltin()].concat(aiCfg.servers.map(function (sv) { return window.GKLLM.probe(sv); }))).then(function (states) {
       if (token !== aiScanToken) return;
-      aiModels = [];
-      states.forEach(function (st) { aiModels = aiModels.concat(st.models); });
-      // in-range models first, biggest first within them
-      aiModels.sort(function (x, y) { return (y.ok - x.ok) || ((y.size || 0) - (x.size || 0)); });
-      renderServers(states);
+      builtinState = states[0];
+      var b = builtinState;
+      $('#builtin-state').textContent = b.ok ? b.models.length + ' models you can use, ' + b.models.filter(function (m) { return m.cached; }).length + ' already downloaded' : b.error;
+      $('#builtin-state').className = 'server-state ' + (b.ok ? 'ok' : 'err');
+      var others = states.slice(1);
+      aiModels = b.models.slice();
+      var ext = [];
+      others.forEach(function (st) { ext = ext.concat(st.models); });
+      // other servers: in-range first, biggest first
+      ext.sort(function (x, y) { return (y.ok - x.ok) || ((y.size || 0) - (x.size || 0)); });
+      aiModels.sort(function (x, y) { return (y.cached - x.cached) || ((x.size || 0) - (y.size || 0)); });
+      aiModels = aiModels.concat(ext);
+      renderServers(others);
+      if (!b.ok && !ext.length) $('#others').open = true;
       fillSelect($('#ai-w'), aiCfg.w); fillSelect($('#ai-b'), aiCfg.b);
-      if (!aiModels.some(function (m) { return m.ok; })) $('#howto').open = true;
       syncMode();
     });
   }
@@ -1327,17 +1374,28 @@
     leg.hidden = !any;
     if (any && !leg.innerHTML) leg.innerHTML = ILL.map(function (k) { return '<li>' + badge(k) + '<span><strong>' + k + '</strong>' + INFO[k].def + '</span></li>'; }).join('');
     $('#rules-help').textContent = any
-      ? 'illegal moves are played on the board and graded on their own scale, with diamond badges so they never get mixed up with legal grades. answers that can\'t be played at all (no such piece, off the board) get asked again, 3 tries, then a random legal move.'
-      : 'only legal moves are played. an answer that isn\'t a legal move gets asked again, 3 tries, then a random legal move is played for it and counted in the review.';
+      ? 'illegal moves count. drag your pieces anywhere: they get played and graded on their own scale, with diamond badges so they never get mixed up with legal grades. gk engine still plays legally, but it will take a king you leave hanging. an ai may play illegal moves too.'
+      : 'normal chess. only legal moves can be played.';
   }
   function syncMode() {
-    var ai = document.querySelector('input[name="mode"]:checked').value === 'ai';
-    $('#engine-fields').hidden = ai;
-    $('#ai-fields').hidden = !ai;
-    $('#new-start').disabled = ai && (!$('#ai-w').value || !$('#ai-b').value);
+    var mode = document.querySelector('input[name="mode"]:checked').value;
+    var ai = mode === 'ai', vs = mode === 'vsai';
+    $('#engine-fields').hidden = mode !== 'engine';
+    $('#color-fields').hidden = ai;
+    $('#ai-fields').hidden = !(ai || vs);
+    $('#ai-b-field').hidden = vs;
+    $('#ai-delay-field').hidden = vs;
+    $('#ai-w-legend').textContent = vs ? 'your opponent' : 'white';
+    $('#ai-w').setAttribute('aria-label', vs ? 'opponent model' : 'white model');
+    var w = $('#ai-w').value, b = $('#ai-b').value;
+    $('#new-start').disabled = (vs && !w) || (ai && (!w || !b));
+    // two different built-in models take turns on the graphics card
+    var note = '';
+    if (ai && w && b && w !== b && w.indexOf('builtin|') === 0 && b.indexOf('builtin|') === 0) note = 'two different built-in models swap in and out of graphics memory every move, which is slow. the same model on both sides, or one from ollama, is quicker.';
+    $('#ai-pick-note').textContent = note;
   }
   document.querySelectorAll('input[name="mode"]').forEach(function (r) {
-    r.addEventListener('change', function () { syncMode(); if (r.checked && r.value === 'ai') scanServers(); });
+    r.addEventListener('change', function () { syncMode(); if (r.checked && r.value !== 'engine' && !aiModels.length) scanServers(); });
   });
   document.querySelectorAll('input[name="airules"]').forEach(function (r) { r.addEventListener('change', syncRules); });
   $('#ai-w').addEventListener('change', syncMode);
@@ -1362,11 +1420,11 @@
   function openNew() {
     var st = S.settings;
     document.querySelectorAll('input[name="mode"]').forEach(function (r) { r.checked = r.value === (st.mode || 'engine'); });
-    document.querySelectorAll('input[name="airules"]').forEach(function (r) { r.checked = r.value === (aiCfg.rules || 'legal'); });
+    document.querySelectorAll('input[name="airules"]').forEach(function (r) { r.checked = r.value === (st.rules || aiCfg.rules || 'legal'); });
     document.querySelectorAll('input[name="aidelay"]').forEach(function (r) { r.checked = +r.value === +(aiCfg.delay || 0); });
     $('#ai-legal').checked = aiCfg.showLegal !== false;
     syncRules(); syncMode();
-    if (st.mode === 'ai') scanServers();
+    if (st.mode === 'ai' || st.mode === 'vsai') scanServers();
     setElo(st.elo);
     document.querySelectorAll('input[name="style"]').forEach(function (r) { r.checked = r.value === (st.style || ''); });
     syncStyle();
@@ -1378,31 +1436,36 @@
   dlgNew.addEventListener('close', function () {
     if (dlgNew.returnValue !== 'start') { if (!S.game) openNew(); return; }
     var mode = document.querySelector('input[name="mode"]:checked').value;
-    if (mode === 'ai') {
+    var rules = document.querySelector('input[name="airules"]:checked').value;
+    S.settings.rules = rules;
+    if (mode === 'ai' || mode === 'vsai') {
       var pickModel = function (key) {
         for (var i = 0; i < aiModels.length; i++) if (aiModels[i].server + '|' + aiModels[i].base + '|' + aiModels[i].id === key) return aiModels[i];
         return null;
       };
       var mw = pickModel($('#ai-w').value), mb = pickModel($('#ai-b').value);
-      if (!mw || !mb) { openNew(); return; }
-      aiCfg.w = $('#ai-w').value; aiCfg.b = $('#ai-b').value;
-      aiCfg.rules = document.querySelector('input[name="airules"]:checked').value;
+      if (!mw || (mode === 'ai' && !mb)) { openNew(); return; }
+      aiCfg.w = $('#ai-w').value; if (mode === 'ai') aiCfg.b = $('#ai-b').value;
+      aiCfg.rules = rules;
       aiCfg.showLegal = $('#ai-legal').checked;
       aiCfg.delay = +document.querySelector('input[name="aidelay"]:checked').value;
       store('gkchess-ai', aiCfg);
       var dep = +document.querySelector('input[name="depth"]:checked').value;
-      S.settings.mode = 'ai'; S.settings.depth = dep; store('gkchess-settings', S.settings);
-      var side = function (m) { return { model: m.id, server: m.server, base: m.base, size: m.size }; };
-      newGame({ mode: 'ai', depth: dep, ai: { w: side(mw), b: side(mb) }, aiRules: aiCfg.rules, aiShowLegal: aiCfg.showLegal, aiDelay: aiCfg.delay });
+      var col = document.querySelector('input[name="color"]:checked').value;
+      S.settings.mode = mode; S.settings.depth = dep; if (mode === 'vsai') S.settings.color = col;
+      store('gkchess-settings', S.settings);
+      var side = function (m) { return { model: m.label || m.id, id: m.id, server: m.server, base: m.base, size: m.size }; };
+      if (mode === 'vsai') newGame({ mode: 'vsai', color: col, depth: dep, ai: { w: side(mw) }, rules: rules, aiShowLegal: aiCfg.showLegal });
+      else newGame({ mode: 'ai', depth: dep, ai: { w: side(mw), b: side(mb) }, rules: rules, aiShowLegal: aiCfg.showLegal, aiDelay: aiCfg.delay });
       return;
     }
     var color = document.querySelector('input[name="color"]:checked').value;
     var depth = +document.querySelector('input[name="depth"]:checked').value;
     var elo = +dlgNew.dataset.elo;
     var style = document.querySelector('input[name="style"]:checked').value || null;
-    S.settings = { elo: elo, color: color, depth: depth, every: S.every, style: style, mode: 'engine' };
+    S.settings = { elo: elo, color: color, depth: depth, every: S.every, style: style, mode: 'engine', rules: rules };
     store('gkchess-settings', S.settings);
-    newGame({ elo: elo, color: color, depth: depth, style: style });
+    newGame({ elo: elo, color: color, depth: depth, style: style, rules: rules });
   });
   dlgNew.addEventListener('cancel', function (e) { if (!S.game) e.preventDefault(); });
   $('#btn-new').onclick = openNew;
@@ -1427,12 +1490,12 @@
     else if (g.player === 'w') tags.push(['BlackElo', String(g.elo)]); else tags.push(['WhiteElo', String(g.elo)]);
     tags.push(['Termination', g.reason || 'unterminated']);
     tags.push(['Annotator', 'gk engine grader']);
-    if (isAI(g)) {
-      tags.push(['Mode', 'local ai vs local ai']);
-      tags.push(['Rules', aiRulesName(g)]);
+    if (anything(g)) tags.push(['Rules', 'anything goes (illegal moves allowed)']);
+    if (hasAI(g)) {
+      tags.push(['Mode', isAI(g) ? 'ai vs ai' : 'you vs ai']);
       var ss = summary(g);
       tags.push(['WhiteBadAnswers', String(ss.w.bad)]); tags.push(['BlackBadAnswers', String(ss.b.bad)]);
-      if (g.aiRules === 'any') { tags.push(['WhiteIllegalMoves', String(ss.w.illegal)]); tags.push(['BlackIllegalMoves', String(ss.b.illegal)]); }
+      if (anything(g)) { tags.push(['WhiteIllegalMoves', String(ss.w.illegal)]); tags.push(['BlackIllegalMoves', String(ss.b.illegal)]); }
     }
     if (s.w.acc !== null) tags.push(['WhiteAccuracy', s.w.acc.toFixed(1)]);
     if (s.b.acc !== null) tags.push(['BlackAccuracy', s.b.acc.toFixed(1)]);
@@ -1472,10 +1535,11 @@
       exportedAt: new Date().toISOString(),
       game: {
         id: g.id, startedAt: g.startedAt, endedAt: g.endedAt, result: g.result, termination: g.reason,
-        mode: isAI(g) ? 'local ai vs local ai' : 'you vs engine',
-        you: isAI(g) ? null : colorName(g.player),
-        engine: isAI(g) ? null : { name: engineName(), elo: g.style ? null : g.elo, style: g.style ? STYLE_NAME[g.style] : null },
-        ais: isAI(g) ? { white: { model: g.ai.w.model, server: g.ai.w.server, sizeB: g.ai.w.size }, black: { model: g.ai.b.model, server: g.ai.b.server, sizeB: g.ai.b.size }, rules: aiRulesName(g), shownLegalMoves: !!g.aiShowLegal } : null,
+        mode: isAI(g) ? 'ai vs ai' : g.mode === 'vsai' ? 'you vs ai' : 'you vs engine',
+        rules: aiRulesName(g),
+        you: g.player ? colorName(g.player) : null,
+        engine: hasAI(g) ? null : { name: engineName(), elo: g.style ? null : g.elo, style: g.style ? STYLE_NAME[g.style] : null },
+        ais: hasAI(g) ? { white: g.ai.w ? { model: g.ai.w.model, server: g.ai.w.server, sizeB: g.ai.w.size } : null, black: g.ai.b ? { model: g.ai.b.model, server: g.ai.b.server, sizeB: g.ai.b.size } : null, shownLegalMoves: !!g.aiShowLegal } : null,
         gradingMs: g.depth, hintsUsed: g.hints || 0,
         startFen: g.startFen
       },
@@ -1506,14 +1570,14 @@
     var out = '# gk chess review\n\n';
     out += '- date: ' + new Date(g.startedAt).toLocaleString() + '\n';
     out += '- white: ' + nm.white + '\n- black: ' + nm.black + '\n- result: ' + w + '\n';
-    if (isAI(g)) out += '- mode: local ai vs local ai, ' + aiRulesName(g) + '\n';
+    out += '- mode: ' + (isAI(g) ? 'ai vs ai' : g.mode === 'vsai' ? 'you vs ai' : 'you vs engine') + ', ' + aiRulesName(g) + '\n';
     out += '- ' + sd.aShort + ' accuracy: ' + (s[you].acc === null ? 'n/a' : s[you].acc.toFixed(1)) + '\n';
     out += '- ' + sd.bShort + ' accuracy: ' + (s[eng].acc === null ? 'n/a' : s[eng].acc.toFixed(1)) + '\n';
     if (g.hints) out += '- hints used: ' + g.hints + '\n';
     out += '\n## grades\n\n| grade | ' + sd.aShort + ' | ' + sd.bShort + ' |\n|---|---|---|\n';
-    var mdCats = isAI(g) && g.aiRules === 'any' ? ORDER.concat(ILL) : ORDER;
+    var mdCats = anything(g) ? ORDER.concat(ILL) : ORDER;
     mdCats.forEach(function (k) { out += '| ' + k + ' | ' + s[you].cats[k] + ' | ' + s[eng].cats[k] + ' |\n'; });
-    if (isAI(g)) out += '| bad answers | ' + s[you].bad + ' | ' + s[eng].bad + ' |\n| random fallbacks | ' + s[you].fallback + ' | ' + s[eng].fallback + ' |\n';
+    if (hasAI(g)) out += '| bad answers | ' + s[you].bad + ' | ' + s[eng].bad + ' |\n| random fallbacks | ' + s[you].fallback + ' | ' + s[eng].fallback + ' |\n';
     out += '\n## moves\n\n| # | side | move | grade | eval (white) | best |\n|---|---|---|---|---|---|\n';
     g.moves.forEach(function (m, i) {
       var c = m.cls;
@@ -1602,7 +1666,7 @@
       S.live = C.buildPos(S.game.startFen, uciList());
       S.analyses = []; S.view = S.game.moves.length; S.flipped = S.game.player === 'b';
       S.thinking = false; S.anaError = null; S.engineError = null; S.selected = -1;
-      stopAI(); S.aiLog = []; S.aiError = null; S.aiPaused = isAI(S.game) && !isOver();
+      stopAI(); S.aiLog = []; S.aiError = null; S.aiPaused = hasAI(S.game) && !isOver() && aiSide(S.game, turn());
       dlgHistory.close(); selectTab('review'); save(); render(); pump();
     }
     if (p) { var g2 = h[+p.dataset.pgn]; download(fileBase(g2) + '.pgn', pgnOf(g2), 'application/x-chess-pgn'); }
@@ -1612,8 +1676,8 @@
     var h = load('gkchess-history', []);
     var rows = [['date', 'mode', 'white', 'black', 'engine_elo', 'engine_style', 'rules', 'result', 'outcome', 'termination', 'moves', 'white_accuracy', 'black_accuracy', 'white_blunders', 'black_blunders', 'white_illegal_moves', 'black_illegal_moves', 'white_bad_answers', 'black_bad_answers', 'pgn']];
     h.forEach(function (g) {
-      var s = summary(g), ai = isAI(g);
-      rows.push([g.startedAt, ai ? 'ai vs ai' : 'you vs engine', sideName(g, 'w'), sideName(g, 'b'), ai || g.style ? '' : g.elo, !ai && g.style ? STYLE_NAME[g.style] : '', ai ? aiRulesName(g) : '',
+      var s = summary(g), ai = hasAI(g);
+      rows.push([g.startedAt, isAI(g) ? 'ai vs ai' : ai ? 'you vs ai' : 'you vs engine', sideName(g, 'w'), sideName(g, 'b'), ai || g.style ? '' : g.elo, !ai && g.style ? STYLE_NAME[g.style] : '', aiRulesName(g),
         g.result, outcome(g), g.reason, Math.ceil(g.moves.length / 2),
         s.w.acc === null ? '' : s.w.acc.toFixed(1), s.b.acc === null ? '' : s.b.acc.toFixed(1),
         s.w.cats.blunder, s.b.cats.blunder, s.w.illegal, s.b.illegal, s.w.bad, s.b.bad, pgnOf(g)]);

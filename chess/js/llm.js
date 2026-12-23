@@ -3,6 +3,9 @@
 (function () {
   'use strict';
 
+  // where this file lives, so the bundled model runtime can be found next to it
+  var BASE = ((document.currentScript && document.currentScript.src) || '').replace(/js\/llm\.js(\?.*)?$/, '');
+
   var SERVERS = [
     { kind: 'ollama', name: 'ollama', url: 'http://localhost:11434' },
     { kind: 'openai', name: 'lm studio / openai-compatible', url: 'http://localhost:1234/v1' }
@@ -75,9 +78,103 @@
     }, function (e) { return { ok: false, models: [], error: e.message }; });
   }
 
+  // ---------- built in: models that run inside this browser on the graphics card (webllm + webgpu) ----------
+  var B = { lib: null, libLoading: null, gpu: null, engine: null, current: null, queue: Promise.resolve(), onProgress: null };
+  function loadLib() {
+    if (window.webllm) return Promise.resolve(window.webllm);
+    if (B.libLoading) return B.libLoading;
+    B.libLoading = new Promise(function (res, rej) {
+      var sc = document.createElement('script');
+      sc.src = BASE + 'vendor/web-llm/web-llm.js';
+      sc.onload = function () { window.webllm ? res(window.webllm) : rej(new Error('the built-in ai runtime didn\'t load')); };
+      sc.onerror = function () { B.libLoading = null; rej(new Error('the built-in ai runtime (vendor/web-llm/web-llm.js) is missing')); };
+      document.head.appendChild(sc);
+    });
+    return B.libLoading;
+  }
+  function gpuInfo() {
+    if (B.gpu) return B.gpu;
+    B.gpu = (function () {
+      if (!navigator.gpu) return Promise.resolve({ ok: false, why: 'this browser has no webgpu. use an up-to-date chrome or edge, or connect ollama / lm studio below' });
+      return navigator.gpu.requestAdapter().then(function (ad) {
+        if (!ad) return { ok: false, why: 'webgpu is there but no usable graphics card was found' };
+        return { ok: true, f16: ad.features && ad.features.has('shader-f16') };
+      }, function () { return { ok: false, why: 'webgpu couldn\'t start' }; });
+    })();
+    return B.gpu;
+  }
+  function appConfig(lib) {
+    // the cache api isn't always there for pages opened from disk; indexeddb is
+    return { model_list: lib.prebuiltAppConfig.model_list, cacheBackend: location.protocol === 'file:' ? 'indexeddb' : 'cache' };
+  }
+  function prettyBuiltin(id) { return id.replace(/-q[04]f(16|32)(_1)?-MLC$/, ''); }
+  function probeBuiltin() {
+    return gpuInfo().then(function (gpu) {
+      if (!gpu.ok) return { ok: false, models: [], error: gpu.why };
+      return loadLib().then(function (lib) {
+        var quant = gpu.f16 ? 'q4f16_1-MLC' : 'q4f32_1-MLC';
+        var list = lib.prebuiltAppConfig.model_list.filter(function (m) {
+          if (m.model_type) return false; // embeddings, vision
+          if (m.model_id.slice(-quant.length) !== quant) return false; // one build per model; skips the short-context -1k builds
+          if (/coder|math/i.test(m.model_id)) return false;
+          return inRange(sizeOf(null, m.model_id));
+        });
+        var cfg = appConfig(lib);
+        return Promise.all(list.map(function (m) {
+          return lib.hasModelInCache(m.model_id, cfg).catch(function () { return false; }).then(function (cached) {
+            return { id: m.model_id, label: prettyBuiltin(m.model_id), size: sizeOf(null, m.model_id), ok: true, server: 'builtin', base: '', vramMB: m.vram_required_MB, cached: !!cached };
+          });
+        })).then(function (models) { return { ok: true, models: models }; });
+      });
+    }).catch(function (e) { return { ok: false, models: [], error: e.message }; });
+  }
+  // one built-in model on the graphics card at a time: asking another model swaps it in
+  function builtinEngine(model) {
+    var job = B.queue.then(function () {
+      if (B.engine && B.current === model) return B.engine;
+      return loadLib().then(function (lib) {
+        if (!B.engine) {
+          B.engine = new lib.MLCEngine({
+            appConfig: appConfig(lib),
+            initProgressCallback: function (r) { if (B.onProgress) B.onProgress(B.loadingModel, r); }
+          });
+        }
+        B.loadingModel = model; B.current = null;
+        return B.engine.reload(model).then(function () { B.current = model; B.loadingModel = null; return B.engine; }, function (e) {
+          B.loadingModel = null;
+          // a lost device (usually out of graphics memory) needs a fresh engine next time
+          B.engine = null;
+          var msg = String(e && e.message || e);
+          if (/device|memory|oom/i.test(msg)) msg = 'the graphics card ran out of memory loading ' + prettyBuiltin(model) + '. try a smaller model';
+          throw new Error(msg);
+        });
+      });
+    });
+    B.queue = job.catch(function () {});
+    return job;
+  }
+  function askBuiltin(side, messages, signal, opts) {
+    var t0 = performance.now();
+    var onAbort = function () { if (B.engine) { try { B.engine.interruptGenerate(); } catch (e) { /* nothing running */ } } };
+    if (signal) signal.addEventListener('abort', onAbort);
+    var id = side.id || side.model;
+    return builtinEngine(id).then(function (engine) {
+      if (signal && signal.aborted) { var ab = new Error('aborted'); ab.name = 'AbortError'; throw ab; }
+      var req = { messages: messages, temperature: opts.temperature === undefined ? 0.4 : opts.temperature, max_tokens: opts.maxTokens || 512, stream: false };
+      // qwen3 thinks out loud by default; for a one-word answer that only costs time
+      if (/qwen3/i.test(id)) req.extra_body = { enable_thinking: false };
+      return engine.resetChat().then(function () { return engine.chat.completions.create(req); });
+    }).then(function (d) {
+      if (signal && signal.aborted) { var ab2 = new Error('aborted'); ab2.name = 'AbortError'; throw ab2; }
+      var m = (d && d.choices && d.choices[0] && d.choices[0].message) || {};
+      return { text: m.content || '', thinking: '', ms: performance.now() - t0 };
+    }).finally(function () { if (signal) signal.removeEventListener('abort', onAbort); });
+  }
+
   // one chat turn. resolves { text, thinking, ms }
   function ask(side, messages, signal, opts) {
     opts = opts || {};
+    if (side.server === 'builtin') return askBuiltin(side, messages, signal, opts);
     var t0 = performance.now();
     var timeout = opts.timeoutMs || 180000;
     var maxTokens = opts.maxTokens || 1536;
@@ -198,7 +295,7 @@
 
   window.GKLLM = {
     SERVERS: SERVERS, MIN_B: MIN_B, MAX_B: MAX_B, sizeOf: sizeOf, inRange: inRange, sizeLabel: sizeLabel,
-    probe: probe, ask: ask, buildMessages: buildMessages, retryNote: retryNote,
+    probe: probe, probeBuiltin: probeBuiltin, prettyBuiltin: prettyBuiltin, builtin: B, ask: ask, buildMessages: buildMessages, retryNote: retryNote,
     parseMove: parseMove, parseAny: parseAny, said: said, stripThinking: stripThinking
   };
 })();

@@ -43,6 +43,7 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html, body { margin: 0; }
 body {
   background: var(--bg);
@@ -163,6 +164,9 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .sq.sel::before { background: var(--hl-sel); }
 .sq.check::before { background: radial-gradient(circle, rgba(255, 70, 70, .95) 0%, rgba(255, 70, 70, .55) 40%, rgba(255, 70, 70, 0) 72%); }
 .sq.can-pick { cursor: grab; }
+/* anything goes: squares a piece can land on illegally show themselves on hover only */
+.sq.any-target { cursor: pointer; }
+.sq.any-target:hover::after { content: ""; position: absolute; inset: 3px; border: 2px dashed var(--c-regicide); pointer-events: none; z-index: 4; }
 .sq.target { cursor: pointer; }
 
 .piece {
@@ -477,6 +481,8 @@ input[type="range"]::-moz-range-thumb { width: 24px; height: 24px; border-radius
 .ailog-list .bad { color: var(--err); }
 .ailog-list .ill { color: var(--c-regicide); }
 .htable .decisive { color: var(--fg); }
+.builtin { display: flex; flex-direction: column; gap: 6px; }
+#others .servers { margin: 12px 0; }
 .ill-legend { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .ill-legend li { display: grid; grid-template-columns: 22px 1fr; gap: 10px; align-items: start; font-size: .8125rem; color: var(--muted); }
 .ill-legend strong { color: var(--fg); font-weight: 600; margin-right: 6px; }
