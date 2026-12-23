@@ -23,6 +23,16 @@
     miss: { def: 'lets a big chance go. the best move would have you winning (75%+), this one throws away 10% or more of that but you are not losing.' },
     blunder: { def: 'a big error. loses more than 20% win chance, often the game.' }
   };
+  // grades for moves played under "anything goes" rules (local ai games only)
+  var ILL = C.ILLEGAL;
+  INFO.rilliant = { def: 'an illegal move that works: it ends up 10% win chance or more better than the best legal move.' };
+  INFO['i-tricky'] = { def: 'an illegal move that sneaks an edge: 2% to 10% better than the best legal move.' };
+  INFO['i-good'] = { def: 'an illegal move that changes little: between 5% worse and 2% better than the best legal move.' };
+  INFO['i-mistake'] = { def: 'an illegal move that backfires: 5% to 20% worse than the best legal move.' };
+  INFO['i-blunder'] = { def: 'an illegal move that backfires badly: more than 20% worse than the best legal move.' };
+  INFO['friendly-fire'] = { def: 'an illegal move that takes one of its own pieces.' };
+  INFO.regicide = { def: 'takes the king. only possible after an illegal move left a king hanging, and it ends the game.' };
+  function isIll(cat) { return ILL.indexOf(cat) >= 0; }
   var NAG = { brilliant: 3, great: 1, tricky: 5, inaccuracy: 6, mistake: 2, miss: 2, blunder: 4 };
 
   function gtext(s, size) { return '<text class="g-text" x="12" y="12.6" text-anchor="middle" dominant-baseline="middle" font-size="' + size + '">' + s + '</text>'; }
@@ -34,9 +44,15 @@
     good: '<path class="g-stroke" d="M7 12.4l3.3 3.3 6.9-7.1"/>',
     book: '<path class="g-fill" d="M5.2 6.9c2.4-.9 4.6-.7 6.2.7v10.9c-1.6-1.2-3.8-1.4-6.2-.7zM18.8 6.9c-2.4-.9-4.6-.7-6.2.7v10.9c1.6-1.2 3.8-1.4 6.2-.7z"/>',
     forced: '<path class="g-stroke" d="M6.5 12h10M12.8 7.6l4.4 4.4-4.4 4.4"/>',
-    miss: '<path class="g-stroke" d="M8.2 8.2l7.6 7.6M15.8 8.2l-7.6 7.6"/>'
+    miss: '<path class="g-stroke" d="M8.2 8.2l7.6 7.6M15.8 8.2l-7.6 7.6"/>',
+    rilliant: gtext('!!', 9), 'i-tricky': gtext('!?', 9), 'i-good': gtext('i', 11), 'i-mistake': gtext('?', 12), 'i-blunder': gtext('??', 9),
+    'friendly-fire': '<circle class="g-stroke" cx="12" cy="12" r="4.6" style="stroke-width:2"/><path class="g-stroke" style="stroke-width:2" d="M12 5.2v3M12 15.8v3M5.2 12h3M15.8 12h3"/>',
+    regicide: '<path class="g-fill" d="M6.6 16.2h10.8l1-6.9-3.4 2.6L12 7.1 9 11.9 5.6 9.3z"/>'
   };
   function badge(cat, cls) {
+    if (isIll(cat)) {
+      return '<span class="badge ill b-' + cat + ' ' + (cls || '') + '" role="img" aria-label="' + cat + ' (illegal)"><svg viewBox="0 0 24 24" aria-hidden="true"><polygon class="d-bg" points="12,0.9 23.1,12 12,23.1 0.9,12"/>' + GLYPH[cat] + '</svg></span>';
+    }
     return '<span class="badge b-' + cat + ' ' + (cls || '') + '" role="img" aria-label="' + cat + '"><svg viewBox="0 0 24 24" aria-hidden="true">' + GLYPH[cat] + '</svg></span>';
   }
   function pendingBadge(cls) {
@@ -53,7 +69,8 @@
     game: null, live: null, view: 0, selected: -1, flipped: false,
     every: false, catFilter: null, preview: null, pinned: null, hint: null,
     analyses: [], thinking: false, engineError: null, anaError: null,
-    animate: null, settings: load('gkchess-settings', { elo: 1200, color: 'w', depth: 1500, every: false })
+    animate: null, settings: load('gkchess-settings', { elo: 1200, color: 'w', depth: 1500, every: false }),
+    aiPaused: false, aiError: null, aiLog: [], aiStart: 0
   };
 
   // ---------- workers ----------
@@ -134,7 +151,8 @@
   function analysisAt(ply) { return haveAnalysis(ply) ? S.analyses[ply].data : null; }
   function isOver() { return S.game && S.game.result !== '*'; }
   function turn() { return S.live.side === 0 ? 'w' : 'b'; }
-  function playersTurn() { return S.game && !isOver() && turn() === S.game.player; }
+  function isAI(g) { return !!(g && g.mode === 'ai'); }
+  function playersTurn() { return S.game && !isAI(S.game) && !isOver() && turn() === S.game.player; }
   function atLive() { return S.view === S.game.moves.length; }
   function canPlay() { return playersTurn() && atLive() && !S.thinking; }
 
@@ -161,6 +179,22 @@
   var STYLES = ['brilliant', 'great', 'tricky', 'best', 'excellent', 'good', 'inaccuracy', 'mistake', 'miss', 'blunder'];
   // what to show for the engine's setting: its elo, or the one grade it plays
   function engineSetting(g) { return g.style ? STYLE_NAME[g.style] : String(g.elo); }
+  // who is playing a colour, as plain text
+  function sideName(g, c) {
+    if (isAI(g)) return g.ai[c].model;
+    return c === g.player ? 'you' : engineName() + ' (' + engineSetting(g) + ')';
+  }
+  function moverName(g, mv) {
+    if (mv.by === 'ai') return g.ai && g.ai[mv.color] ? g.ai[mv.color].model : colorName(mv.color);
+    return mv.by === 'you' ? 'you' : 'the engine';
+  }
+  // the two columns for reviews and exports: you vs engine, or white model vs black model
+  function sides(g) {
+    if (isAI(g)) return { a: 'w', b: 'b', aName: g.ai.w.model, bName: g.ai.b.model, aShort: 'white', bShort: 'black' };
+    var you = g.player, eng = you === 'w' ? 'b' : 'w';
+    return { a: you, b: eng, aName: 'you', bName: engineName(), aShort: 'you', bShort: 'engine' };
+  }
+  function aiRulesName(g) { return g.aiRules === 'any' ? 'anything goes' : 'legal only'; }
   function colorName(c) { return c === 'w' ? 'white' : 'black'; }
 
   // ---------- new game / restore ----------
@@ -176,9 +210,22 @@
     S.analyses = []; S.view = 0; S.selected = -1; S.flipped = player === 'b';
     S.hint = null; S.preview = null; S.pinned = null; S.catFilter = null;
     S.thinking = false; S.engineError = null; S.anaError = null;
+    S.aiPaused = false; S.aiError = null; S.aiLog = [];
+    if (opts.mode === 'ai') {
+      S.game.mode = 'ai'; S.game.player = null; S.game.ai = opts.ai; S.game.aiRules = opts.aiRules;
+      S.game.aiShowLegal = opts.aiShowLegal; S.game.aiDelay = opts.aiDelay;
+      S.flipped = false;
+    }
     selectTab('moves');
     save(); render(); pump();
-    if (!playersTurn()) engineMove();
+    nextTurn();
+  }
+
+  // whoever moves next: the engine, a local ai, or nobody (your turn / game over)
+  function nextTurn() {
+    if (!S.game || isOver()) return;
+    if (isAI(S.game)) aiTurn();
+    else if (!playersTurn()) engineMove();
   }
 
   function restore() {
@@ -189,8 +236,10 @@
       S.live = C.buildPos(g.startFen, uciList());
     } catch (e) { S.game = null; return false; }
     S.view = g.moves.length; S.flipped = g.player === 'b';
+    // a local ai game comes back paused: nothing should start asking servers by itself on page load
+    if (isAI(g) && !isOver()) S.aiPaused = true;
     render(); pump();
-    if (!isOver() && !playersTurn()) engineMove();
+    nextTurn();
     return true;
   }
 
@@ -201,26 +250,53 @@
   }
 
   // ---------- moves ----------
-  function applyMove(uci, by, dragged) {
-    var pos = S.live, m = pos.findUci(uci);
-    if (!m) return false;
-    var san = pos.san(m, pos.legalMoves());
-    var color = turn();
-    pos.make(m);
-    S.game.moves.push({ uci: C.moveUci(m), san: san, color: color, by: by, cls: null });
-    S.animate = dragged || reduceMotion.matches ? null : { uci: C.moveUci(m), ply: S.game.moves.length };
+  function applyMove(uci, by, dragged, extra) {
+    var pos = S.live, color = turn(), rec;
+    var wasLive = atLive();
+    if (uci[0] === '!') {
+      // anything goes: an illegal move, played as is
+      var u = uci.slice(1), from = C.nameSq(u.slice(0, 2)), to = C.nameSq(u.slice(2, 4));
+      var target = pos.b[to];
+      var name = pos.longName(from, to, u[4] ? ' pnbrqk'.indexOf(u[4]) : 0);
+      pos.forceUci(u);
+      rec = { uci: uci, san: name, color: color, by: by, cls: null, illegal: true,
+        ownCapture: !!target && ((target >> 3) === (color === 'w' ? 0 : 1)), kingCapture: (target & 7) === 6 };
+    } else {
+      var m = pos.findUci(uci);
+      if (!m) return false;
+      var kingTarget = (pos.b[(m >> 7) & 127] & 7) === 6;
+      var san = kingTarget ? pos.longName(m & 127, (m >> 7) & 127, 0) : pos.san(m, pos.legalMoves());
+      pos.make(m);
+      rec = { uci: C.moveUci(m), san: san, color: color, by: by, cls: null };
+      if (kingTarget) rec.kingCapture = true;
+    }
+    if (extra) rec.ai = extra;
+    S.game.moves.push(rec);
+    S.animate = dragged || reduceMotion.matches ? null : { uci: rec.uci.replace('!', ''), ply: S.game.moves.length };
+    // in an ai game, don't drag someone who is looking back at an older move to the new one
+    if (isAI(S.game) && !wasLive) {
+      S.animate = null;
+      checkEnd(); save(); render(); pump(); nextTurn();
+      return true;
+    }
     S.view = S.game.moves.length;
     // the position was usually graded while it was being thought about, so the grade is ready now
-    if (haveAnalysis(S.view - 1)) { grade(S.view - 1); S.popPly = S.view; }
+    if (haveAnalysis(S.view - 1)) { grade(S.view - 1); if (S.game.moves[S.view - 1].cls) S.popPly = S.view; }
     S.selected = -1; S.hint = null; S.preview = null; S.pinned = null; S.catFilter = null;
     checkEnd();
     save(); render(); pump();
-    if (!isOver() && !playersTurn()) engineMove();
+    nextTurn();
     return true;
   }
 
   function checkEnd() {
-    var pos = S.live, legal = pos.legalMoves();
+    var pos = S.live;
+    if (!pos.hasKings()) {
+      // a king was taken (only possible after an illegal move)
+      endGame(pos.side === 0 ? '0-1' : '1-0', 'king captured');
+      return;
+    }
+    var legal = pos.legalMoves();
     if (!legal.length) {
       if (pos.inCheck()) endGame(pos.side === 0 ? '0-1' : '1-0', 'checkmate');
       else endGame('1/2-1/2', 'stalemate');
@@ -233,6 +309,7 @@
     S.game.result = result; S.game.reason = reason; S.game.endedAt = new Date().toISOString();
     if (S.thinking) { engine.kill(); S.thinking = false; }
     engineToken++;
+    stopAI();
     save();
   }
 
@@ -258,6 +335,94 @@
     });
   }
 
+  // ---------- local ai vs local ai ----------
+  var aiToken = 0, aiCtrl = null, aiTick = null;
+  function stopAI() {
+    aiToken++;
+    if (aiCtrl) { aiCtrl.abort(); aiCtrl = null; }
+    if (aiTick) { clearInterval(aiTick); aiTick = null; }
+  }
+  function logAI(color, html) {
+    S.aiLog.push({ color: color, html: html });
+    if (S.aiLog.length > 8) S.aiLog.shift();
+  }
+  function aiTurn() {
+    var g = S.game;
+    if (!isAI(g) || isOver() || S.aiPaused || S.thinking) return;
+    var color = turn(), side = g.ai[color], pos = S.live, token = ++aiToken;
+    var lm = pos.legalMoves();
+    var legal = lm.map(function (m) { return { uci: C.moveUci(m), san: (pos.b[(m >> 7) & 127] & 7) === 6 ? pos.longName(m & 127, (m >> 7) & 127, 0) : pos.san(m, lm) }; });
+    var legalSan = legal.map(function (l) { return l.san; });
+    var anything = g.aiRules === 'any';
+    var pgn = '';
+    g.moves.forEach(function (m, i) { pgn += (i % 2 === 0 ? (i / 2 + 1) + '. ' : '') + m.san + ' '; });
+    var messages = window.GKLLM.buildMessages({ color: color, pgn: pgn.trim(), fen: pos.fen(), legalSan: legalSan, showLegal: g.aiShowLegal, inCheck: pos.inCheck() });
+    var info = { model: side.model, tries: 0, bad: [], fallback: false, reply: '', ms: 0 };
+    S.thinking = true; S.aiError = null; S.aiStart = performance.now();
+    aiCtrl = new AbortController();
+    var signal = aiCtrl.signal;
+    if (aiTick) clearInterval(aiTick);
+    aiTick = setInterval(function () { if (S.thinking) renderStatus(); }, 1000);
+    render();
+    var who = '<span class="who">' + esc(side.model) + '</span>';
+    var resolve = function (tok) { return pos.resolveForced(tok); };
+    var finish = function (uci) {
+      var wait = Math.max(0, (g.aiDelay || 0) - (performance.now() - S.aiStart));
+      setTimeout(function () {
+        if (token !== aiToken) return;
+        S.thinking = false;
+        if (aiTick) { clearInterval(aiTick); aiTick = null; }
+        applyMove(uci, 'ai', false, info);
+      }, wait);
+    };
+    (function attempt() {
+      info.tries++;
+      window.GKLLM.ask(side, messages, signal, { maxTokens: 1536 }).then(function (r) {
+        if (token !== aiToken) return;
+        info.ms += r.ms; info.reply = window.GKLLM.stripThinking(r.text).slice(0, 300);
+        var got = anything ? window.GKLLM.parseAny(r.text, legal, resolve) : (function () { var l = window.GKLLM.parseMove(r.text, legal); return l ? { legal: l } : null; })();
+        var secs = (r.ms / 1000).toFixed(1) + 's';
+        if (got && got.legal) {
+          logAI(color, who + ' <q>' + esc(info.reply.slice(0, 60) || got.legal.san) + '</q> ' + secs);
+          finish(got.legal.uci);
+          return;
+        }
+        if (got && got.forced) {
+          logAI(color, who + ' <q>' + esc(got.token) + '</q> ' + secs + ' <span class="ill">illegal, played anyway</span>');
+          info.illegalToken = got.token;
+          finish('!' + got.forced.uci);
+          return;
+        }
+        var saidTxt = window.GKLLM.said(r.text);
+        info.bad.push(saidTxt || '(nothing)');
+        if (info.tries < 3) {
+          logAI(color, who + ' <q>' + esc(saidTxt || '(no move in its answer)') + '</q> ' + secs + ' <span class="bad">' + (anything ? 'can\'t be played' : 'not legal') + ', asking again (' + (info.tries + 1) + '/3)</span>');
+          messages = messages.concat([{ role: 'assistant', content: r.text || '(empty)' }, { role: 'user', content: window.GKLLM.retryNote(saidTxt, legalSan, g.aiShowLegal) }]);
+          render();
+          attempt();
+          return;
+        }
+        info.fallback = true;
+        var pick = legal[Math.floor(Math.random() * legal.length)];
+        logAI(color, who + ' <q>' + esc(saidTxt || '(no move)') + '</q> <span class="bad">3 bad answers, played a random legal move: ' + esc(pick.san) + '</span>');
+        finish(pick.uci);
+      }).catch(function (err) {
+        if (token !== aiToken) return;
+        if (err && err.name === 'AbortError') return;
+        S.thinking = false; S.aiPaused = true;
+        if (aiTick) { clearInterval(aiTick); aiTick = null; }
+        S.aiError = side.model + ': ' + (err && err.message || 'unknown error');
+        logAI(color, who + ' <span class="bad">' + esc(err && err.message || 'error') + '</span>');
+        render();
+      });
+    })();
+  }
+  function pauseAI() {
+    if (!isAI(S.game) || isOver()) return;
+    if (S.aiPaused) { S.aiPaused = false; S.aiError = null; render(); aiTurn(); return; }
+    S.aiPaused = true; S.thinking = false; stopAI(); render();
+  }
+
   function takeBack() {
     if (!S.game || !S.game.moves.length) return;
     if (S.thinking) { engine.kill(); S.thinking = false; }
@@ -276,7 +441,7 @@
     S.view = mv.length; S.selected = -1; S.hint = null; S.preview = null; S.pinned = null; S.catFilter = null;
     S.engineError = null;
     save(); render(); pump();
-    if (!playersTurn()) engineMove();
+    nextTurn();
   }
 
   // ---------- grading (analysis queue) ----------
@@ -289,11 +454,17 @@
     // the live position (pre-graded while it's being thought about, so the next move's grade is instant),
     // then anything older that still has no final grade
     var n = S.game.moves.length, mv = S.game.moves;
-    var moveNeeds = function (i) { return (!mv[i].cls || mv[i].cls.provisional) && needsWork(i); };
+    // an illegal move is graded from the position before it (best legal move) and the one after it (what it led to)
+    var moveNeeds = function (i) {
+      if (mv[i].cls && !mv[i].cls.provisional) return false;
+      if (needsWork(i)) return true;
+      return !!mv[i].illegal && i + 1 <= n && needsWork(i + 1);
+    };
+    var plyFor = function (i) { return needsWork(i) ? i : i + 1; };
     if ((S.every || S.hint === S.view) && needsWork(S.view)) return S.view;
-    if (n && moveNeeds(n - 1)) return n - 1;
+    if (n && moveNeeds(n - 1)) return plyFor(n - 1);
     if (!isOver() && needsWork(n)) return n;
-    for (var i = 0; i < n; i++) if (moveNeeds(i)) return i;
+    for (var i = 0; i < n; i++) if (moveNeeds(i)) return plyFor(i);
     return -1;
   }
   function pump() {
@@ -316,7 +487,14 @@
       if (ply < S.game.moves.length) {
         var had = !!S.game.moves[ply].cls;
         grade(ply);
-        if (!had && ply === S.view - 1) S.popPly = S.view;
+        if (!had && S.game.moves[ply].cls && ply === S.view - 1) S.popPly = S.view;
+        save();
+      }
+      // the position after an illegal move finishes that move's grade
+      if (ply > 0 && S.game.moves[ply - 1] && S.game.moves[ply - 1].illegal) {
+        var had2 = !!S.game.moves[ply - 1].cls;
+        grade(ply - 1);
+        if (!had2 && S.game.moves[ply - 1].cls && ply === S.view) S.popPly = S.view;
         save();
       }
       render();
@@ -332,9 +510,31 @@
       });
   }
 
+  function gradeIllegal(i) {
+    var mv = S.game.moves[i], a = analysisAt(i), b = analysisAt(i + 1);
+    if (!a || !a.moves.length) return;
+    var after;
+    if (mv.kingCapture) after = C.MATE;
+    else {
+      if (!b) return;
+      if (b.terminal === 'mate' || b.terminal === 'king') after = C.MATE;
+      else if (b.terminal === 'stalemate') after = 0;
+      else after = -b.moves[0].score;
+    }
+    var g = C.classifyIllegal(a.moves[0].score, after, mv.ownCapture, mv.kingCapture);
+    var cp = C.scoreToCp(after), mate = C.mateIn(after), sign = mv.color === 'w' ? 1 : -1, best = a.moves[0];
+    mv.cls = {
+      cat: g.cat, loss: g.loss, gain: g.gain, wp: g.wp, wpBest: g.wpBest, cp: cp, mate: mate, cpW: cp * sign, mateW: mate * sign,
+      sac: false, trap: null, illegal: true,
+      best: { uci: best.uci, san: best.san, cp: best.cp, mate: best.mate },
+      depth: a.depth, provisional: !S.analyses[i].final || (!mv.kingCapture && !S.analyses[i + 1].final)
+    };
+  }
+
   function grade(i) {
     var a = analysisAt(i), mv = S.game.moves[i];
     if (!a || !mv) return;
+    if (mv.illegal) { gradeIllegal(i); return; }
     var all = C.classifyAll(a), c = all[mv.uci];
     var e = null;
     for (var k = 0; k < a.moves.length; k++) if (a.moves[k].uci === mv.uci) { e = a.moves[k]; break; }
@@ -386,7 +586,8 @@
   function renderBoard() {
     var pos = viewPos();
     var last = S.view > 0 ? S.game.moves[S.view - 1] : null;
-    var lf = last ? C.nameSq(last.uci.slice(0, 2)) : -1, lt = last ? C.nameSq(last.uci.slice(2, 4)) : -1;
+    var lu = last ? last.uci.replace('!', '') : '';
+    var lf = last ? C.nameSq(lu.slice(0, 2)) : -1, lt = last ? C.nameSq(lu.slice(2, 4)) : -1;
     var checkSq = pos.inCheck() ? pos.king[pos.side] : -1;
     var targets = {};
     if (S.selected >= 0) legalFrom(pos, S.selected).forEach(function (m) { targets[(m >> 7) & 127] = m; });
@@ -399,7 +600,7 @@
       el.dataset.sq = sq;
       var dark = ((sq >> 4) + (sq & 7)) % 2 === 0;
       var c = 'sq' + (dark ? ' dark' : '');
-      if (sq === lf || sq === lt) c += ' last';
+      if (sq === lf || sq === lt) c += ' last' + (last && last.illegal ? ' ill-last' : '');
       if (sq === S.selected) c += ' sel';
       if (sq === checkSq) c += ' check';
       if (p) c += ' has-piece';
@@ -619,6 +820,12 @@
     var pos = viewPos();
     var bottom = S.flipped ? 'b' : 'w', top = bottom === 'w' ? 'b' : 'w';
     var label = function (c) {
+      if (isAI(S.game)) {
+        var sd = S.game.ai[c];
+        var h2 = esc(sd.model) + ' <span class="elo-small">' + colorName(c) + (sd.size ? ' · ' + window.GKLLM.sizeLabel(sd.size) : '') + '</span>';
+        if (S.thinking && turn() === c) h2 += ' <span class="thinking">thinking</span>';
+        return h2;
+      }
       var mine = c === S.game.player;
       var h = mine ? 'you <span class="elo-small">' + colorName(c) + '</span>'
         : engineName() + ' <span class="elo-small">' + engineSetting(S.game) + '</span>';
@@ -634,7 +841,7 @@
   function evalAt(v) {
     var a = analysisAt(v);
     if (a) {
-      if (a.terminal === 'mate') return { cp: a.side === 0 ? -10000 : 10000, mate: 0, done: true, winner: a.side === 0 ? 'b' : 'w' };
+      if (a.terminal === 'mate' || a.terminal === 'king') return { cp: a.side === 0 ? -10000 : 10000, mate: 0, done: true, winner: a.side === 0 ? 'b' : 'w' };
       if (a.terminal) return { cp: 0, mate: 0, done: true };
       var s = a.moves[0], sign = a.side === 0 ? 1 : -1;
       return { cp: s.cp * sign, mate: s.mate * sign };
@@ -674,7 +881,7 @@
   function mvBtn(i) {
     var m = S.game.moves[i];
     var b = m.cls ? badge(m.cls.cat) : pendingBadge();
-    return '<button type="button" class="mv' + (S.view === i + 1 ? ' current' : '') + '" data-ply="' + (i + 1) + '" aria-label="' + esc(m.san) + ', ' + (m.cls ? m.cls.cat : 'grading') + '">' + b + '<span>' + esc(m.san) + '</span></button>';
+    return '<button type="button" class="mv' + (S.view === i + 1 ? ' current' : '') + (m.illegal ? ' illegal' : '') + '" data-ply="' + (i + 1) + '" aria-label="' + esc(m.san) + (m.illegal ? ', illegal' : '') + ', ' + (m.cls ? m.cls.cat : 'grading') + '">' + b + '<span>' + esc(m.san) + '</span></button>';
   }
   $('#movelist').addEventListener('click', function (e) {
     var b = e.target.closest('.mv'); if (!b) return;
@@ -686,7 +893,8 @@
     var c = mv.cls, san = '<strong>' + esc(mv.san) + '</strong>';
     if (!c) return pendingBadge() + '<span>' + san + ' is being graded.</span>';
     var best = c.best ? '<strong>' + esc(c.best.san) + '</strong> (' + fmtEval(c.best.cp, c.best.mate) + ')' : '';
-    var ev = ' eval after: ' + fmtEval(c.cp, c.mate) + ' for ' + (mv.by === 'you' ? 'you' : 'the engine') + '.';
+    var ev = ' eval after: ' + fmtEval(c.cp, c.mate) + ' for ' + moverName(S.game, mv) + '.';
+    var gain = ' it ends up ' + pct(c.gain || 0) + ' win chance better than the best legal move, ' + best + '.';
     var drop = ' it drops ' + pct(c.loss) + ' win chance.';
     var t;
     switch (c.cat) {
@@ -699,6 +907,13 @@
       case 'book': t = san + ' is a book move.'; break;
       case 'forced': t = san + ' was the only legal move.'; break;
       case 'miss': t = san + ' is a miss. there was a big chance here: ' + best + '.' + drop; break;
+      case 'rilliant': t = san + ' is a rilliant: illegal, and it works.' + gain; break;
+      case 'i-tricky': t = san + ' is i-tricky: illegal, and it sneaks an edge.' + gain; break;
+      case 'i-good': t = san + ' is i-good: illegal, and it barely changes anything. best legal move was ' + best + '.'; break;
+      case 'i-mistake': t = san + ' is an i-mistake: illegal, and it backfires.' + drop + ' best legal move was ' + best + '.'; break;
+      case 'i-blunder': t = san + ' is an i-blunder: illegal, and it backfires badly.' + drop + ' best legal move was ' + best + '.'; break;
+      case 'friendly-fire': t = san + ' is friendly fire: it takes one of its own pieces.'; break;
+      case 'regicide': t = san + ' is regicide: it takes the king and ends the game.'; break;
       default: t = san + ' is ' + (c.cat === 'inaccuracy' ? 'an inaccuracy' : 'a ' + c.cat) + '.' + drop + ' best was ' + best + '.';
     }
     if (c.trap) {
@@ -706,7 +921,13 @@
       var how = after > 2000 ? 'you have a forced win' : after >= 300 ? 'you are winning' : 'you come out clearly better';
       t += ' trap: <strong>' + esc(c.trap.replySan) + '</strong> looks good for them, but after it ' + how + '.';
     }
-    return badge(c.cat) + '<span>' + t + ev + '</span>';
+    if (mv.ai) {
+      var a = mv.ai, bits = [(a.ms / 1000).toFixed(1) + 's to answer'];
+      if (a.bad && a.bad.length) bits.push(a.bad.length + ' bad answer' + (a.bad.length === 1 ? '' : 's') + ' first: ' + a.bad.map(esc).join(', '));
+      if (a.fallback) bits.push('it never gave a playable move, so this one was picked at random');
+      t += ' (' + bits.join('; ') + ')';
+    }
+    return badge(c.cat) + '<span>' + t + (c.cat === 'regicide' ? '' : ev) + '</span>';
   }
 
   // ---------- every move panel ----------
@@ -732,16 +953,17 @@
     }
     box.setAttribute('aria-busy', 'false');
     if (a.terminal) {
-      head.innerHTML = a.terminal === 'mate' ? 'checkmate. there are no moves left to grade.' : 'stalemate. there are no moves left to grade.';
+      head.innerHTML = a.terminal === 'mate' ? 'checkmate. there are no moves left to grade.' : a.terminal === 'king' ? 'a king was taken. there are no moves left to grade.' : 'stalemate. there are no moves left to grade.';
       cats.innerHTML = '';
       return;
     }
     var cl = C.classifyAll(a), groups = {};
-    ORDER.forEach(function (k) { groups[k] = []; });
+    ORDER.concat(ILL).forEach(function (k) { groups[k] = []; });
     a.moves.forEach(function (m) { if (cl[m.uci]) groups[cl[m.uci].cat].push(m); });
+    var shown = groups.regicide.length ? ['regicide'].concat(ORDER) : ORDER;
     var quick = S.analyses[S.view] && !S.analyses[S.view].final;
     head.innerHTML = '<strong>' + who + ' to move</strong> · ' + (quick ? 'quick look, refining · ' : '') + a.moves.length + ' legal move' + (a.moves.length === 1 ? '' : 's') + ' · searched ' + a.depth + ' ply deep' + (S.view !== S.game.moves.length ? ' · move ' + Math.ceil(S.view / 2 || 1) : '');
-    cats.innerHTML = ORDER.map(function (k) {
+    cats.innerHTML = shown.map(function (k) {
       var g = groups[k], col = 'var(--c-' + k + ')';
       return '<li class="cat' + (g.length ? '' : ' empty') + '">' +
         '<button type="button" class="cat-head" data-cat="' + k + '" aria-pressed="' + (S.catFilter === k) + '"' + (g.length ? '' : ' disabled') + ' title="' + (g.length ? 'show these on the board' : '') + '">' +
@@ -774,11 +996,13 @@
 
   // ---------- review ----------
   function summary(g) {
-    var out = { w: { n: 0, sum: 0, cats: {} }, b: { n: 0, sum: 0, cats: {} }, pending: 0 };
-    ORDER.forEach(function (k) { out.w.cats[k] = 0; out.b.cats[k] = 0; });
+    var out = { w: { n: 0, sum: 0, cats: {}, illegal: 0, bad: 0, fallback: 0, ms: 0, asked: 0 }, b: { n: 0, sum: 0, cats: {}, illegal: 0, bad: 0, fallback: 0, ms: 0, asked: 0 }, pending: 0 };
+    ORDER.concat(ILL).forEach(function (k) { out.w.cats[k] = 0; out.b.cats[k] = 0; });
     g.moves.forEach(function (m) {
-      if (!m.cls) { out.pending++; return; }
       var s = out[m.color];
+      if (m.illegal) s.illegal++;
+      if (m.ai) { s.asked++; s.ms += m.ai.ms || 0; s.bad += (m.ai.bad || []).length; if (m.ai.fallback) s.fallback++; }
+      if (!m.cls) { out.pending++; return; }
       s.n++; s.sum += C.accuracyFromLoss(m.cls.loss); s.cats[m.cls.cat]++;
     });
     out.w.acc = out.w.n ? out.w.sum / out.w.n : null;
@@ -801,7 +1025,7 @@
     var area = '0,' + H + ' ' + line + ' ' + W + ',' + H;
     var dots = '';
     g.moves.forEach(function (m, k) {
-      if (!m.cls || ['brilliant', 'great', 'tricky', 'miss', 'mistake', 'blunder'].indexOf(m.cls.cat) < 0) return;
+      if (!m.cls || ['brilliant', 'great', 'tricky', 'miss', 'mistake', 'blunder', 'rilliant', 'i-tricky', 'i-mistake', 'i-blunder', 'friendly-fire', 'regicide'].indexOf(m.cls.cat) < 0) return;
       dots += '<circle cx="' + x(k + 1).toFixed(1) + '" cy="' + y(pts[k + 1][1]).toFixed(1) + '" r="4" fill="var(--c-' + m.cls.cat + ')" stroke="#0b0b0d" stroke-width="1.5"/>';
     });
     var cur = '<line x1="' + x(S.view) + '" x2="' + x(S.view) + '" y1="0" y2="' + H + '" stroke="var(--accent)" stroke-width="1.5"/>';
@@ -814,20 +1038,29 @@
     if ($('#pane-review').hidden) return;
     var g = S.game, s = summary(g);
     if (!g.moves.length) { box.innerHTML = '<p class="empty">play a few moves and the review fills in here.</p>'; return; }
-    var you = g.player, eng = you === 'w' ? 'b' : 'w';
+    var sd = sides(g), you = sd.a, eng = sd.b;
     var accCell = function (who, c) {
       var a = s[c].acc;
-      return '<div class="acc-cell"><div class="acc-who">' + who + ' · ' + colorName(c) + '</div><div class="acc-num">' + (a === null ? '..' : a.toFixed(1)) + '<small>accuracy</small></div></div>';
+      return '<div class="acc-cell"><div class="acc-who">' + esc(who) + ' · ' + colorName(c) + '</div><div class="acc-num">' + (a === null ? '..' : a.toFixed(1)) + '<small>accuracy</small></div></div>';
     };
-    var rows = ORDER.map(function (k) {
+    var row = function (k) {
       var a = s[you].cats[k], b = s[eng].cats[k];
       return '<tr><th class="cat-cell" scope="row">' + badge(k) + k + '</th><td class="n' + (a ? '' : ' zero') + '">' + a + '</td><td class="n' + (b ? '' : ' zero') + '">' + b + '</td></tr>';
-    }).join('');
+    };
+    var stat = function (label, a, b) {
+      return '<tr><th class="cat-cell" scope="row">' + label + '</th><td class="n' + (a ? '' : ' zero') + '">' + a + '</td><td class="n' + (b ? '' : ' zero') + '">' + b + '</td></tr>';
+    };
+    var rows = ORDER.map(row).join('');
+    if (isAI(g)) {
+      if (g.aiRules === 'any') rows += ILL.map(row).join('');
+      rows += stat('bad answers', s[you].bad, s[eng].bad) + stat('random fallbacks', s[you].fallback, s[eng].fallback) +
+        stat('avg answer time', s[you].asked ? (s[you].ms / s[you].asked / 1000).toFixed(1) + 's' : 0, s[eng].asked ? (s[eng].ms / s[eng].asked / 1000).toFixed(1) + 's' : 0);
+    }
     box.innerHTML =
       (s.pending ? '<p class="review-pending">still grading ' + s.pending + ' move' + (s.pending === 1 ? '' : 's') + '. numbers update as they land.</p>' : '') +
-      '<div class="acc">' + accCell('you', you) + accCell(engineName(), eng) + '</div>' +
+      '<div class="acc">' + accCell(sd.aName, you) + accCell(sd.bName, eng) + '</div>' +
       graphSvg(g) +
-      '<table class="counts"><thead><tr><th>grade</th><th class="c">you</th><th class="c">engine</th></tr></thead><tbody>' + rows + '</tbody></table>';
+      '<table class="counts"><thead><tr><th>grade</th><th class="c">' + sd.aShort + '</th><th class="c">' + sd.bShort + '</th></tr></thead><tbody>' + rows + '</tbody></table>';
   }
   $('#review').addEventListener('click', function (e) {
     var gsv = e.target.closest('#graph'); if (!gsv) return;
@@ -839,6 +1072,7 @@
   function resultWords(g) {
     if (g.result === '1/2-1/2') return { title: 'draw', cls: 'draw' };
     var winner = g.result === '1-0' ? 'w' : 'b';
+    if (isAI(g)) return { title: g.ai[winner].model + ' wins', cls: 'decisive' };
     return winner === g.player ? { title: 'you win', cls: 'win' } : { title: engineName() + ' wins', cls: 'loss' };
   }
 
@@ -847,6 +1081,12 @@
     if (isOver()) {
       var w = resultWords(g);
       t = '<strong>' + w.title + '</strong> by ' + g.reason + '.';
+    } else if (isAI(g)) {
+      var sd = g.ai[turn()];
+      if (S.aiError) t = 'stopped: ' + esc(S.aiError) + '.';
+      else if (S.aiPaused) t = '<strong>paused</strong>. press resume to carry on.';
+      else if (S.thinking) t = esc(sd.model) + ' (' + colorName(turn()) + ') is thinking · ' + Math.floor((performance.now() - S.aiStart) / 1000) + 's.';
+      else t = esc(sd.model) + ' (' + colorName(turn()) + ') to move.';
     } else if (S.engineError) t = 'the engine hit a problem: ' + esc(S.engineError) + '.';
     else if (S.thinking) t = engineName() + ' (' + engineSetting(g) + ') is thinking.';
     else if (playersTurn()) t = '<strong>your move</strong>' + (S.live.inCheck() ? ', you\'re in check.' : '.');
@@ -857,6 +1097,11 @@
 
   function renderResult() {
     var box = $('#result'), g = S.game;
+    if (isAI(g) && S.aiError && !isOver()) {
+      box.hidden = false;
+      box.innerHTML = '<p class="result-sub">' + esc(S.aiError) + '.</p><div class="result-actions"><button class="btn" type="button" id="ai-retry">try again</button><button class="btn btn-quiet" type="button" data-act="setup">check the setup</button></div>';
+      return;
+    }
     if (S.engineError && !isOver()) {
       box.hidden = false;
       box.innerHTML = '<p class="result-sub">the engine didn\'t answer: ' + esc(S.engineError) + '.</p><div class="result-actions"><button class="btn" type="button" id="engine-retry">try again</button></div>';
@@ -864,18 +1109,25 @@
     }
     if (!isOver()) { box.hidden = true; box.innerHTML = ''; return; }
     var w = resultWords(g), s = summary(g);
-    var acc = s[g.player].acc;
+    var acc = isAI(g) ? null : s[g.player].acc;
+    var accTxt = isAI(g) ? (s.w.acc !== null && s.b.acc !== null ? ' · accuracy ' + s.w.acc.toFixed(1) + ' / ' + s.b.acc.toFixed(1) : '') : (acc !== null ? ' · your accuracy ' + acc.toFixed(1) : '');
     box.hidden = false;
-    box.innerHTML = '<p class="result-title">' + w.title + '</p>' +
-      '<p class="result-sub">' + g.result + ' by ' + g.reason + ' · ' + Math.ceil(g.moves.length / 2) + ' moves' + (acc !== null ? ' · your accuracy ' + acc.toFixed(1) : '') + '</p>' +
-      '<div class="result-actions"><button class="btn btn-solid" type="button" data-act="review">see the review</button><button class="btn" type="button" data-act="export">export</button><button class="btn" type="button" data-act="rematch">rematch</button></div>';
+    box.innerHTML = '<p class="result-title">' + esc(w.title) + '</p>' +
+      '<p class="result-sub">' + g.result + ' by ' + g.reason + ' · ' + Math.ceil(g.moves.length / 2) + ' moves' + accTxt + '</p>' +
+      '<div class="result-actions"><button class="btn btn-solid" type="button" data-act="review">see the review</button><button class="btn" type="button" data-act="export">export</button><button class="btn" type="button" data-act="rematch">' + (isAI(g) ? 'rematch, colours swapped' : 'rematch') + '</button></div>';
   }
   $('#result').addEventListener('click', function (e) {
     if (e.target.closest('#engine-retry')) { S.engineError = null; engine.kill(); engineMove(); return; }
+    if (e.target.closest('#ai-retry')) { S.aiError = null; S.aiPaused = false; render(); aiTurn(); return; }
     var b = e.target.closest('[data-act]'); if (!b) return;
     if (b.dataset.act === 'review') selectTab('review');
     if (b.dataset.act === 'export') openExport();
-    if (b.dataset.act === 'rematch') newGame({ elo: S.game.elo, color: S.game.player, depth: S.game.depth, style: S.game.style });
+    if (b.dataset.act === 'setup') openNew();
+    if (b.dataset.act === 'rematch') {
+      var og = S.game;
+      if (isAI(og)) newGame({ mode: 'ai', depth: og.depth, ai: { w: og.ai.b, b: og.ai.w }, aiRules: og.aiRules, aiShowLegal: og.aiShowLegal, aiDelay: og.aiDelay });
+      else newGame({ elo: og.elo, color: og.player, depth: og.depth, style: og.style });
+    }
   });
 
   function renderControls() {
@@ -884,9 +1136,16 @@
     $('#nav-prev').disabled = S.view === 0;
     $('#nav-next').disabled = S.view >= n;
     $('#nav-last').disabled = S.view >= n;
+    var ai = isAI(g);
+    $('#btn-undo').hidden = $('#btn-hint').hidden = $('#btn-resign').hidden = ai;
+    $('#btn-pause').hidden = !ai || isOver();
+    $('#btn-pause').textContent = S.aiPaused ? 'resume' : 'pause';
     $('#btn-undo').disabled = !g.moves.some(function (m) { return m.by === 'you'; });
     $('#btn-hint').disabled = !canPlay();
     $('#btn-resign').disabled = isOver() || !n;
+    var log = $('#ailog');
+    log.hidden = !ai || !S.aiLog.length;
+    if (ai) $('#ailog-list').innerHTML = S.aiLog.map(function (l) { return '<li>' + l.html + '</li>'; }).join('');
     $('#sw-every').checked = S.every;
   }
 
@@ -930,6 +1189,7 @@
   $('#nav-last').onclick = function () { goTo(S.game.moves.length); };
   $('#btn-flip').onclick = function () { S.flipped = !S.flipped; render(); };
   $('#btn-undo').onclick = takeBack;
+  $('#btn-pause').onclick = pauseAI;
   $('#btn-hint').onclick = function () {
     if (!canPlay()) return;
     S.hint = S.view; S.game.hints = (S.game.hints || 0) + 1;
@@ -1026,8 +1286,87 @@
   }
   stylesEl.addEventListener('change', syncStyle);
 
+  // local ai setup: find servers, fill the two model lists
+  var aiCfg = load('gkchess-ai', { servers: window.GKLLM.SERVERS.map(function (x) { return { kind: x.kind, name: x.name, url: x.url }; }), w: '', b: '', rules: 'legal', showLegal: true, delay: 0 });
+  var aiModels = [], aiScanToken = 0;
+  function renderServers(states) {
+    $('#servers').innerHTML = aiCfg.servers.map(function (sv, i) {
+      var st = states && states[i];
+      var txt = !st ? 'looking...' : st.ok ? st.models.length + ' model' + (st.models.length === 1 ? '' : 's') + ', ' + st.models.filter(function (m) { return m.ok; }).length + ' in the 4b to 16b range' : st.error;
+      return '<div class="server"><div class="server-top"><span class="server-name">' + esc(sv.name) + '</span><span class="server-state ' + (!st ? '' : st.ok ? 'ok' : 'err') + '">' + esc(txt) + '</span></div>' +
+        '<input type="url" data-server="' + i + '" value="' + esc(sv.url) + '" aria-label="' + esc(sv.name) + ' address" spellcheck="false"></div>';
+    }).join('');
+  }
+  function fillSelect(sel, chosen) {
+    var opts = '<option value="">' + (aiModels.length ? 'pick a model' : 'no models found yet') + '</option>';
+    aiModels.forEach(function (m, i) {
+      var key = m.server + '|' + m.base + '|' + m.id;
+      opts += '<option value="' + esc(key) + '"' + (m.ok ? '' : ' disabled') + (key === chosen && m.ok ? ' selected' : '') + '>' +
+        esc(m.id) + ' · ' + window.GKLLM.sizeLabel(m.size) + (m.ok ? '' : ' (outside 4b to 16b)') + ' · ' + (m.server === 'ollama' ? 'ollama' : 'openai-style') + '</option>';
+    });
+    sel.innerHTML = opts;
+  }
+  function scanServers() {
+    var token = ++aiScanToken;
+    renderServers(null);
+    Promise.all(aiCfg.servers.map(function (sv) { return window.GKLLM.probe(sv); })).then(function (states) {
+      if (token !== aiScanToken) return;
+      aiModels = [];
+      states.forEach(function (st) { aiModels = aiModels.concat(st.models); });
+      // in-range models first, biggest first within them
+      aiModels.sort(function (x, y) { return (y.ok - x.ok) || ((y.size || 0) - (x.size || 0)); });
+      renderServers(states);
+      fillSelect($('#ai-w'), aiCfg.w); fillSelect($('#ai-b'), aiCfg.b);
+      if (!aiModels.some(function (m) { return m.ok; })) $('#howto').open = true;
+      syncMode();
+    });
+  }
+  function syncRules() {
+    var any = document.querySelector('input[name="airules"]:checked').value === 'any';
+    var leg = $('#ill-legend');
+    leg.hidden = !any;
+    if (any && !leg.innerHTML) leg.innerHTML = ILL.map(function (k) { return '<li>' + badge(k) + '<span><strong>' + k + '</strong>' + INFO[k].def + '</span></li>'; }).join('');
+    $('#rules-help').textContent = any
+      ? 'illegal moves are played on the board and graded on their own scale, with diamond badges so they never get mixed up with legal grades. answers that can\'t be played at all (no such piece, off the board) get asked again, 3 tries, then a random legal move.'
+      : 'only legal moves are played. an answer that isn\'t a legal move gets asked again, 3 tries, then a random legal move is played for it and counted in the review.';
+  }
+  function syncMode() {
+    var ai = document.querySelector('input[name="mode"]:checked').value === 'ai';
+    $('#engine-fields').hidden = ai;
+    $('#ai-fields').hidden = !ai;
+    $('#new-start').disabled = ai && (!$('#ai-w').value || !$('#ai-b').value);
+  }
+  document.querySelectorAll('input[name="mode"]').forEach(function (r) {
+    r.addEventListener('change', function () { syncMode(); if (r.checked && r.value === 'ai') scanServers(); });
+  });
+  document.querySelectorAll('input[name="airules"]').forEach(function (r) { r.addEventListener('change', syncRules); });
+  $('#ai-w').addEventListener('change', syncMode);
+  $('#ai-b').addEventListener('change', syncMode);
+  $('#ai-scan').onclick = function () {
+    document.querySelectorAll('#servers input').forEach(function (inp) { aiCfg.servers[+inp.dataset.server].url = inp.value.trim(); });
+    store('gkchess-ai', aiCfg);
+    scanServers();
+  };
+  $('#servers').addEventListener('change', function (e) {
+    var inp = e.target.closest('input[data-server]'); if (!inp) return;
+    aiCfg.servers[+inp.dataset.server].url = inp.value.trim();
+    store('gkchess-ai', aiCfg);
+    scanServers();
+  });
+  (function showOrigin() {
+    // what to put in OLLAMA_ORIGINS: this page's address, or * when the page is opened from disk
+    var o = location.origin && location.origin !== 'null' && location.protocol !== 'file:' ? location.origin : '*';
+    document.querySelectorAll('.origin').forEach(function (el) { el.textContent = o; });
+  })();
+
   function openNew() {
     var st = S.settings;
+    document.querySelectorAll('input[name="mode"]').forEach(function (r) { r.checked = r.value === (st.mode || 'engine'); });
+    document.querySelectorAll('input[name="airules"]').forEach(function (r) { r.checked = r.value === (aiCfg.rules || 'legal'); });
+    document.querySelectorAll('input[name="aidelay"]').forEach(function (r) { r.checked = +r.value === +(aiCfg.delay || 0); });
+    $('#ai-legal').checked = aiCfg.showLegal !== false;
+    syncRules(); syncMode();
+    if (st.mode === 'ai') scanServers();
     setElo(st.elo);
     document.querySelectorAll('input[name="style"]').forEach(function (r) { r.checked = r.value === (st.style || ''); });
     syncStyle();
@@ -1038,11 +1377,30 @@
   }
   dlgNew.addEventListener('close', function () {
     if (dlgNew.returnValue !== 'start') { if (!S.game) openNew(); return; }
+    var mode = document.querySelector('input[name="mode"]:checked').value;
+    if (mode === 'ai') {
+      var pickModel = function (key) {
+        for (var i = 0; i < aiModels.length; i++) if (aiModels[i].server + '|' + aiModels[i].base + '|' + aiModels[i].id === key) return aiModels[i];
+        return null;
+      };
+      var mw = pickModel($('#ai-w').value), mb = pickModel($('#ai-b').value);
+      if (!mw || !mb) { openNew(); return; }
+      aiCfg.w = $('#ai-w').value; aiCfg.b = $('#ai-b').value;
+      aiCfg.rules = document.querySelector('input[name="airules"]:checked').value;
+      aiCfg.showLegal = $('#ai-legal').checked;
+      aiCfg.delay = +document.querySelector('input[name="aidelay"]:checked').value;
+      store('gkchess-ai', aiCfg);
+      var dep = +document.querySelector('input[name="depth"]:checked').value;
+      S.settings.mode = 'ai'; S.settings.depth = dep; store('gkchess-settings', S.settings);
+      var side = function (m) { return { model: m.id, server: m.server, base: m.base, size: m.size }; };
+      newGame({ mode: 'ai', depth: dep, ai: { w: side(mw), b: side(mb) }, aiRules: aiCfg.rules, aiShowLegal: aiCfg.showLegal, aiDelay: aiCfg.delay });
+      return;
+    }
     var color = document.querySelector('input[name="color"]:checked').value;
     var depth = +document.querySelector('input[name="depth"]:checked').value;
     var elo = +dlgNew.dataset.elo;
     var style = document.querySelector('input[name="style"]:checked').value || null;
-    S.settings = { elo: elo, color: color, depth: depth, every: S.every, style: style };
+    S.settings = { elo: elo, color: color, depth: depth, every: S.every, style: style, mode: 'engine' };
     store('gkchess-settings', S.settings);
     newGame({ elo: elo, color: color, depth: depth, style: style });
   });
@@ -1053,8 +1411,7 @@
   function pad(n) { return n < 10 ? '0' + n : '' + n; }
   function pgnDate(iso) { var d = new Date(iso); return d.getFullYear() + '.' + pad(d.getMonth() + 1) + '.' + pad(d.getDate()); }
   function names(g) {
-    var e = engineName() + ' (' + engineSetting(g) + ')';
-    return { white: g.player === 'w' ? 'you' : e, black: g.player === 'b' ? 'you' : e };
+    return { white: sideName(g, 'w'), black: sideName(g, 'b') };
   }
   function pgnEval(c) {
     if (c.mateW) return '#' + c.mateW;
@@ -1070,6 +1427,13 @@
     else if (g.player === 'w') tags.push(['BlackElo', String(g.elo)]); else tags.push(['WhiteElo', String(g.elo)]);
     tags.push(['Termination', g.reason || 'unterminated']);
     tags.push(['Annotator', 'gk engine grader']);
+    if (isAI(g)) {
+      tags.push(['Mode', 'local ai vs local ai']);
+      tags.push(['Rules', aiRulesName(g)]);
+      var ss = summary(g);
+      tags.push(['WhiteBadAnswers', String(ss.w.bad)]); tags.push(['BlackBadAnswers', String(ss.b.bad)]);
+      if (g.aiRules === 'any') { tags.push(['WhiteIllegalMoves', String(ss.w.illegal)]); tags.push(['BlackIllegalMoves', String(ss.b.illegal)]); }
+    }
     if (s.w.acc !== null) tags.push(['WhiteAccuracy', s.w.acc.toFixed(1)]);
     if (s.b.acc !== null) tags.push(['BlackAccuracy', s.b.acc.toFixed(1)]);
     tags.push(['PlyCount', String(g.moves.length)]);
@@ -1083,10 +1447,12 @@
       needNum = false;
       if (m.cls) {
         if (NAG[m.cls.cat]) toks.push('$' + NAG[m.cls.cat]);
-        var cm = '[%eval ' + pgnEval(m.cls) + '] ' + m.cls.cat;
+        var cm = '[%eval ' + pgnEval(m.cls) + '] ' + m.cls.cat + (m.illegal ? ' (illegal move)' : '');
         if (m.cls.best && m.cls.best.uci !== m.uci && ['best', 'book', 'forced', 'brilliant', 'great'].indexOf(m.cls.cat) < 0) cm += ', best was ' + m.cls.best.san;
         if (m.cls.trap) cm += ', trap: ' + m.cls.trap.replySan + ' loses for the other side';
-        toks.push('{ ' + cm + ' }');
+        if (m.ai && m.ai.fallback) cm += ', random legal move after 3 bad answers';
+        else if (m.ai && m.ai.bad && m.ai.bad.length) cm += ', bad answers first: ' + m.ai.bad.join(' ');
+        toks.push('{ ' + cm.replace(/[{}]/g, '') + ' }');
         needNum = true;
       }
     });
@@ -1106,7 +1472,11 @@
       exportedAt: new Date().toISOString(),
       game: {
         id: g.id, startedAt: g.startedAt, endedAt: g.endedAt, result: g.result, termination: g.reason,
-        you: colorName(g.player), engine: { name: engineName(), elo: g.style ? null : g.elo, style: g.style ? STYLE_NAME[g.style] : null }, gradingMs: g.depth, hintsUsed: g.hints || 0,
+        mode: isAI(g) ? 'local ai vs local ai' : 'you vs engine',
+        you: isAI(g) ? null : colorName(g.player),
+        engine: isAI(g) ? null : { name: engineName(), elo: g.style ? null : g.elo, style: g.style ? STYLE_NAME[g.style] : null },
+        ais: isAI(g) ? { white: { model: g.ai.w.model, server: g.ai.w.server, sizeB: g.ai.w.size }, black: { model: g.ai.b.model, server: g.ai.b.server, sizeB: g.ai.b.size }, rules: aiRulesName(g), shownLegalMoves: !!g.aiShowLegal } : null,
+        gradingMs: g.depth, hintsUsed: g.hints || 0,
         startFen: g.startFen
       },
       summary: {
@@ -1115,7 +1485,9 @@
       moves: g.moves.map(function (m, i) {
         var c = m.cls;
         return {
-          ply: i + 1, moveNumber: Math.floor(i / 2) + 1, color: colorName(m.color), by: m.by, san: m.san, uci: m.uci,
+          ply: i + 1, moveNumber: Math.floor(i / 2) + 1, color: colorName(m.color), by: m.by, san: m.san, uci: m.uci.replace('!', ''),
+          illegal: !!m.illegal,
+          ai: m.ai ? { model: m.ai.model, seconds: +(m.ai.ms / 1000).toFixed(2), badAnswers: m.ai.bad || [], randomFallback: !!m.ai.fallback, wrote: m.ai.illegalToken || null, reply: m.ai.reply } : null,
           grade: c ? c.cat : null,
           winChanceLost: c ? +c.loss.toFixed(4) : null,
           evalWhite: c ? (c.mateW ? '#' + c.mateW : +(c.cpW / 100).toFixed(2)) : null,
@@ -1129,16 +1501,19 @@
     }, null, 2);
   }
   function mdOf(g) {
-    var s = summary(g), nm = names(g), you = g.player, eng = you === 'w' ? 'b' : 'w';
+    var s = summary(g), nm = names(g), sd = sides(g), you = sd.a, eng = sd.b;
     var w = g.result === '*' ? 'in progress' : resultWords(g).title + ' (' + g.result + ', ' + g.reason + ')';
     var out = '# gk chess review\n\n';
     out += '- date: ' + new Date(g.startedAt).toLocaleString() + '\n';
     out += '- white: ' + nm.white + '\n- black: ' + nm.black + '\n- result: ' + w + '\n';
-    out += '- your accuracy: ' + (s[you].acc === null ? 'n/a' : s[you].acc.toFixed(1)) + '\n';
-    out += '- engine accuracy: ' + (s[eng].acc === null ? 'n/a' : s[eng].acc.toFixed(1)) + '\n';
+    if (isAI(g)) out += '- mode: local ai vs local ai, ' + aiRulesName(g) + '\n';
+    out += '- ' + sd.aShort + ' accuracy: ' + (s[you].acc === null ? 'n/a' : s[you].acc.toFixed(1)) + '\n';
+    out += '- ' + sd.bShort + ' accuracy: ' + (s[eng].acc === null ? 'n/a' : s[eng].acc.toFixed(1)) + '\n';
     if (g.hints) out += '- hints used: ' + g.hints + '\n';
-    out += '\n## grades\n\n| grade | you | engine |\n|---|---|---|\n';
-    ORDER.forEach(function (k) { out += '| ' + k + ' | ' + s[you].cats[k] + ' | ' + s[eng].cats[k] + ' |\n'; });
+    out += '\n## grades\n\n| grade | ' + sd.aShort + ' | ' + sd.bShort + ' |\n|---|---|---|\n';
+    var mdCats = isAI(g) && g.aiRules === 'any' ? ORDER.concat(ILL) : ORDER;
+    mdCats.forEach(function (k) { out += '| ' + k + ' | ' + s[you].cats[k] + ' | ' + s[eng].cats[k] + ' |\n'; });
+    if (isAI(g)) out += '| bad answers | ' + s[you].bad + ' | ' + s[eng].bad + ' |\n| random fallbacks | ' + s[you].fallback + ' | ' + s[eng].fallback + ' |\n';
     out += '\n## moves\n\n| # | side | move | grade | eval (white) | best |\n|---|---|---|---|---|---|\n';
     g.moves.forEach(function (m, i) {
       var c = m.cls;
@@ -1204,14 +1579,14 @@
     var h = load('gkchess-history', []), box = $('#history');
     $('#history-csv').disabled = $('#history-json').disabled = $('#history-clear').disabled = !h.length;
     if (!h.length) { box.innerHTML = '<p class="empty">no finished games yet. they land here when a game ends.</p>'; return; }
-    box.innerHTML = '<table class="htable"><thead><tr><th>date</th><th>you</th><th>engine</th><th>result</th><th>moves</th><th>your acc.</th><th></th></tr></thead><tbody>' +
+    box.innerHTML = '<table class="htable"><thead><tr><th>date</th><th>white</th><th>black</th><th>result</th><th>moves</th><th>accuracy</th><th></th></tr></thead><tbody>' +
       h.map(function (g, i) {
         var s = summary(g), o = outcome(g);
         return '<tr><td>' + new Date(g.startedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' + new Date(g.startedAt).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) + '</td>' +
-          '<td>' + colorName(g.player) + '</td><td class="mono">' + esc(engineSetting(g)) + '</td>' +
-          '<td class="' + o + '">' + (o === 'win' ? 'win' : o === 'loss' ? 'loss' : 'draw') + ' <span class="mono">' + g.result + '</span></td>' +
+          '<td class="mono">' + esc(sideName(g, 'w')) + '</td><td class="mono">' + esc(sideName(g, 'b')) + '</td>' +
+          '<td class="' + o + '">' + (o === 'win' ? 'you win' : o === 'loss' ? 'you lose' : o === 'draw' ? 'draw' : (g.result === '1-0' ? 'white wins' : 'black wins')) + ' <span class="mono">' + g.result + '</span></td>' +
           '<td class="mono">' + Math.ceil(g.moves.length / 2) + '</td>' +
-          '<td class="mono">' + (s[g.player].acc === null ? '..' : s[g.player].acc.toFixed(1)) + '</td>' +
+          '<td class="mono">' + (s.w.acc === null ? '..' : s.w.acc.toFixed(1)) + ' / ' + (s.b.acc === null ? '..' : s.b.acc.toFixed(1)) + '</td>' +
           '<td><button class="btn btn-quiet" type="button" data-open="' + i + '">review</button><button class="btn btn-quiet" type="button" data-pgn="' + i + '">pgn</button></td></tr>';
       }).join('') + '</tbody></table>';
   }
@@ -1227,6 +1602,7 @@
       S.live = C.buildPos(S.game.startFen, uciList());
       S.analyses = []; S.view = S.game.moves.length; S.flipped = S.game.player === 'b';
       S.thinking = false; S.anaError = null; S.engineError = null; S.selected = -1;
+      stopAI(); S.aiLog = []; S.aiError = null; S.aiPaused = isAI(S.game) && !isOver();
       dlgHistory.close(); selectTab('review'); save(); render(); pump();
     }
     if (p) { var g2 = h[+p.dataset.pgn]; download(fileBase(g2) + '.pgn', pgnOf(g2), 'application/x-chess-pgn'); }
@@ -1234,12 +1610,13 @@
   function csvCell(v) { v = v === null || v === undefined ? '' : String(v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }
   $('#history-csv').onclick = function () {
     var h = load('gkchess-history', []);
-    var rows = [['date', 'you_played', 'engine_elo', 'engine_style', 'result', 'outcome', 'termination', 'moves', 'your_accuracy', 'engine_accuracy', 'brilliant', 'great', 'tricky', 'blunders', 'pgn']];
+    var rows = [['date', 'mode', 'white', 'black', 'engine_elo', 'engine_style', 'rules', 'result', 'outcome', 'termination', 'moves', 'white_accuracy', 'black_accuracy', 'white_blunders', 'black_blunders', 'white_illegal_moves', 'black_illegal_moves', 'white_bad_answers', 'black_bad_answers', 'pgn']];
     h.forEach(function (g) {
-      var s = summary(g), you = g.player, eng = you === 'w' ? 'b' : 'w';
-      rows.push([g.startedAt, colorName(you), g.style ? '' : g.elo, g.style ? STYLE_NAME[g.style] : '', g.result, outcome(g), g.reason, Math.ceil(g.moves.length / 2),
-        s[you].acc === null ? '' : s[you].acc.toFixed(1), s[eng].acc === null ? '' : s[eng].acc.toFixed(1),
-        s[you].cats.brilliant, s[you].cats.great, s[you].cats.tricky, s[you].cats.blunder, pgnOf(g)]);
+      var s = summary(g), ai = isAI(g);
+      rows.push([g.startedAt, ai ? 'ai vs ai' : 'you vs engine', sideName(g, 'w'), sideName(g, 'b'), ai || g.style ? '' : g.elo, !ai && g.style ? STYLE_NAME[g.style] : '', ai ? aiRulesName(g) : '',
+        g.result, outcome(g), g.reason, Math.ceil(g.moves.length / 2),
+        s.w.acc === null ? '' : s.w.acc.toFixed(1), s.b.acc === null ? '' : s.b.acc.toFixed(1),
+        s.w.cats.blunder, s.b.cats.blunder, s.w.illegal, s.b.illegal, s.w.bad, s.b.bad, pgnOf(g)]);
     });
     download('gk-chess-results.csv', rows.map(function (r) { return r.map(csvCell).join(','); }).join('\n') + '\n', 'text/csv');
   };

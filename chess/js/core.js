@@ -412,6 +412,88 @@ function GKChessCore(asWorker) {
     return 0;
   };
 
+  // ---------- illegal moves ("anything goes" games) ----------
+  Pos.prototype.hasKings = function () {
+    var w = false, bk = false;
+    for (var sq = 0; sq < 128; sq++) {
+      if (sq & 0x88) { sq += 7; continue; }
+      if (this.b[sq] === KING) w = true; else if (this.b[sq] === (KING | 8)) bk = true;
+    }
+    return w && bk;
+  };
+
+  // play from->to whether or not it is legal. keeps castling / en passant / promotion right when it can.
+  Pos.prototype.forceMove = function (from, to, promo) {
+    var arr = new Int32Array(256), n = this.gen(arr, 0, false), i;
+    for (i = 0; i < n; i++) {
+      var g = arr[i];
+      if ((g & 127) === from && ((g >> 7) & 127) === to && (((g >> 14) & 7) === (promo || 0) || (!promo && ((g >> 14) & 7) === QUEEN))) { this.make(g); return g; }
+    }
+    var p = this.b[from], fl = this.b[to] ? F_CAP : 0, r = to >> 4, t = p & 7;
+    if (t === PAWN && (r === 7 || r === 0)) { promo = promo || QUEEN; fl |= F_PROMO; } else promo = 0;
+    if (t === KING && (from === 4 || from === 116) && (to === from + 2 || to === from - 2)) {
+      var rook = to > from ? from + 3 : from - 4;
+      if (this.b[rook] === (ROOK | (p & 8))) { fl = F_CASTLE; }
+    }
+    var m = mk(from, to, promo, fl);
+    this.make(m);
+    return m;
+  };
+  Pos.prototype.forceUci = function (u) {
+    return this.forceMove(nameSq(u.slice(0, 2)), nameSq(u.slice(2, 4)), u[4] ? ' pnbrqk'.indexOf(u[4]) : 0);
+  };
+  function cheb(a, b) { return Math.max(Math.abs((a & 7) - (b & 7)), Math.abs((a >> 4) - (b >> 4))); }
+
+  // read a move a model wrote (san or uci) and work out what it would do if illegal moves were allowed.
+  // returns { uci, from, to, promo } or null when it can't be played at all (no such piece, off the board...)
+  Pos.prototype.resolveForced = function (token) {
+    var us = this.side, ub = us << 3, b = this.b;
+    var t = String(token).replace(/[+#!?]+$/g, '').replace(/0/g, 'O').replace(/=/g, '').trim();
+    var from = -1, to = -1, promo = 0, m;
+    var ok = function (f, tt, pr) {
+      if (f < 0 || tt < 0 || f === tt) return null;
+      var pc = b[f];
+      if (!pc || (pc >> 3) !== us) return null;
+      if (b[tt] === (KING | ub)) return null; // can't take your own king
+      var r = tt >> 4;
+      if ((pc & 7) === PAWN && r === (us === WHITE ? 0 : 7)) return null; // a pawn can't go to its own back rank
+      if (pr === KING) return null;
+      return { from: f, to: tt, promo: pr, uci: sqName(f) + sqName(tt) + (pr ? ' pnbrqk'[pr] : '') };
+    };
+    if (t === 'O-O' || t === 'O-O-O') {
+      var k = us === WHITE ? 4 : 116;
+      if (b[k] !== (KING | ub)) return null;
+      return ok(k, t === 'O-O' ? k + 2 : k - 2, 0);
+    }
+    if ((m = t.match(/^([a-h][1-8])([a-h][1-8])([qrbn])?$/))) return ok(nameSq(m[1]), nameSq(m[2]), m[3] ? ' pnbrqk'.indexOf(m[3]) : 0);
+    m = t.match(/^([KQRBN])?([a-h])?([1-8])?x?([a-h][1-8])([QRBNqrbn])?$/);
+    if (!m) return null;
+    var type = m[1] ? ' PNBRQK'.indexOf(m[1]) : PAWN;
+    to = nameSq(m[4]);
+    promo = m[5] ? ' pnbrqk'.indexOf(m[5].toLowerCase()) : 0;
+    var cands = [];
+    for (var sq = 0; sq < 128; sq++) {
+      if (sq & 0x88) { sq += 7; continue; }
+      if (b[sq] !== (type | ub)) continue;
+      if (m[2] && (sq & 7) !== m[2].charCodeAt(0) - 97) continue;
+      if (m[3] && (sq >> 4) !== m[3].charCodeAt(0) - 49) continue;
+      cands.push(sq);
+    }
+    if (!cands.length) return null;
+    // prefer a piece that could at least make that move ignoring checks, then the nearest one
+    var arr = new Int32Array(256), n = this.gen(arr, 0, false), reach = {};
+    for (var i = 0; i < n; i++) if (((arr[i] >> 7) & 127) === to) reach[arr[i] & 127] = 1;
+    cands.sort(function (x, y) { return ((reach[y] || 0) - (reach[x] || 0)) || (cheb(x, to) - cheb(y, to)); });
+    return ok(cands[0], to, promo);
+  };
+
+  // long notation for a move that may be illegal: Qd1-h5, Nb1xb5, e7-e8=Q
+  Pos.prototype.longName = function (from, to, promo) {
+    var p = this.b[from], t = p & 7;
+    if (t === KING && (from === 4 || from === 116) && Math.abs(to - from) === 2) return to > from ? 'O-O' : 'O-O-O';
+    return (t === PAWN ? '' : ' PNBRQK'[t]) + sqName(from) + (this.b[to] ? 'x' : '-') + sqName(to) + (promo ? '=' + ' PNBRQK'[promo] : ((t === PAWN && ((to >> 4) === 7 || (to >> 4) === 0)) ? '=Q' : ''));
+  };
+
   Pos.prototype.san = function (m, legal) {
     var from = m & 127, to = (m >> 7) & 127, promo = (m >> 14) & 7, fl = m >>> 17;
     var p = this.b[from] & 7, s;
@@ -872,6 +954,8 @@ function GKChessCore(asWorker) {
       var top = results[0].score;
       for (var i = 0; i < results.length; i++) {
         var r = results[i];
+        // after an illegal move a king can be left hanging: taking it ends the game, no search needed
+        if ((pos.b[(r.m >> 7) & 127] & 7) === KING) { temp.push(MATE - 1); continue; }
         // a move already 3.5+ pawns behind gets a shallower look: its grade won't change and the time goes to the rest
         var sd = (d >= 5 && Math.abs(top) < MATE_BOUND && r.score < top - 350) ? d - 2 : d;
         pos.make(r.m);
@@ -956,7 +1040,8 @@ function GKChessCore(asWorker) {
       var isTop = mv.score >= bestScore;
       var cpDiff = Math.min(2000, scoreToCp(bestScore) - scoreToCp(mv.score));
       var cat;
-      if (a.legalCount === 1) cat = 'forced';
+      if (mv.kingCapture) cat = 'regicide';
+      else if (a.legalCount === 1) cat = 'forced';
       else if (a.book && a.book.indexOf(mv.uci) >= 0) cat = 'book';
       else if (mv.sac && loss <= 0.02 && wp >= 0.5 && wpBest < 0.97 && !(mv.score > MATE_BOUND && bestScore > MATE_BOUND && mateIn(mv.score) <= 1 && false)) cat = 'brilliant';
       else if (isTop && second !== null && !mv.recapture && !mv.free && wpBest - winProb(second) >= 0.12 && wpBest >= 0.3 && wpBest < 0.985) cat = 'great';
@@ -972,6 +1057,21 @@ function GKChessCore(asWorker) {
       out[mv.uci] = { cat: cat, loss: loss, wp: wp, wpBest: wpBest };
     }
     return out;
+  }
+
+  // grade a move played under "anything goes" rules. bestLegal: best legal score before it (mover's side).
+  // after: the score after it, mover's side. ownCapture: it took one of its own pieces. kingCapture: it took a king.
+  var ILLEGAL = ['rilliant', 'i-tricky', 'i-good', 'i-mistake', 'i-blunder', 'friendly-fire', 'regicide'];
+  function classifyIllegal(bestLegal, after, ownCapture, kingCapture) {
+    var wb = winProb(bestLegal), wa = winProb(after), d = wa - wb, cat;
+    if (kingCapture) cat = 'regicide';
+    else if (ownCapture) cat = 'friendly-fire';
+    else if (d >= 0.10) cat = 'rilliant';
+    else if (d >= 0.02) cat = 'i-tricky';
+    else if (d > -0.05) cat = 'i-good';
+    else if (d >= -0.20) cat = 'i-mistake';
+    else cat = 'i-blunder';
+    return { cat: cat, loss: Math.max(0, -d), gain: Math.max(0, d), wp: wa, wpBest: wb };
   }
 
   function accuracyFromLoss(loss) {
@@ -1045,6 +1145,8 @@ function GKChessCore(asWorker) {
   function buildPos(startFen, moves) {
     var p = new Pos().load(startFen || START_FEN);
     for (var i = 0; i < moves.length; i++) {
+      // "!e1e5" is a move played under "anything goes" rules: apply it as is
+      if (moves[i][0] === '!') { p.forceUci(moves[i].slice(1)); continue; }
       var m = p.findUci(moves[i]);
       if (!m) throw new Error('illegal move in history: ' + moves[i]);
       p.make(m);
@@ -1057,6 +1159,7 @@ function GKChessCore(asWorker) {
   // the returned result is the deeper one, with traps checked.
   function analyze(startFen, moves, timeMs, lastMoveUci, onProgress) {
     var pos = buildPos(startFen, moves);
+    if (!pos.hasKings()) return { fen: pos.fen(), side: pos.side, legalCount: 0, moves: [], depth: 0, book: [], bestPv: [], evalScore: -MATE, terminal: 'king' };
     var legal = pos.legalMoves();
     var res = { fen: pos.fen(), side: pos.side, legalCount: legal.length, moves: [], depth: 0, book: bookMoves(pos), bestPv: [], evalScore: 0 };
     if (!legal.length) {
@@ -1106,6 +1209,10 @@ function GKChessCore(asWorker) {
     for (var i = 0; i < sa.list.length; i++) {
       var r = sa.list[i], m = r.m, fl = m >>> 17, to = (m >> 7) & 127;
       var captured = (fl & F_EP) ? 100 : ((fl & F_CAP) ? SEEV[pos.b[to] & 7] : 0);
+      if ((pos.b[to] & 7) === KING) {
+        res.moves.push({ uci: moveUci(m), san: pos.longName(m & 127, to, 0).replace('-', 'x'), score: r.score, cp: scoreToCp(r.score), mate: 1, sac: false, trap: null, capture: true, free: true, kingCapture: true, recapture: false });
+        continue;
+      }
       var san = pos.san(m, ctx.legal);
       pos.make(m);
       // material the opponent can now win by capturing, beyond what was already loose
@@ -1118,7 +1225,7 @@ function GKChessCore(asWorker) {
       var free = !!(fl & F_CAP) && !(fl & F_EP) && seeCapture(pos, m) >= 200;
       res.moves.push({
         uci: moveUci(m), san: san, score: r.score, cp: scoreToCp(r.score), mate: mateIn(r.score),
-        sac: sac, trap: null, capture: !!(fl & F_CAP), free: free,
+        sac: sac, trap: null, capture: !!(fl & F_CAP), free: free, kingCapture: (pos.b[to] & 7) === KING,
         recapture: !!(fl & F_CAP) && ctx.lastWasCapture && to === ctx.lastTo
       });
     }
@@ -1283,7 +1390,7 @@ function GKChessCore(asWorker) {
   var api = {
     START_FEN: START_FEN, Pos: Pos, moveUci: moveUci, sqName: sqName, nameSq: nameSq, to64: to64,
     buildPos: buildPos, analyze: analyze, think: think, pickStyled: pickStyled, STYLE_CHAIN: STYLE_CHAIN, perft: perft, classifyAll: classifyAll,
-    winProb: winProb, scoreToCp: scoreToCp, mateIn: mateIn, accuracyFromLoss: accuracyFromLoss,
+    winProb: winProb, classifyIllegal: classifyIllegal, ILLEGAL: ILLEGAL, scoreToCp: scoreToCp, mateIn: mateIn, accuracyFromLoss: accuracyFromLoss,
     CATEGORIES: CATEGORIES, strength: strength, bookMoves: bookMoves, ttClear: ttClear,
     MATE: MATE, MATE_BOUND: MATE_BOUND,
     F_CAP: F_CAP, F_EP: F_EP, F_CASTLE: F_CASTLE, F_PROMO: F_PROMO

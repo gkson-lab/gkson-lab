@@ -24,6 +24,15 @@ open `chess/index.html` in a browser. that's it. (serving the folder with any st
 - **one-grade mode.** instead of a strength, the engine can play only one kind of move: brilliants only, tricky only,
   blunders only, or any of the ten grades. it grades all its moves each turn and plays that grade when one exists,
   otherwise the nearest it can find (for blunders only, the worst move on the board).
+- **local ai vs local ai.** two language models running on your computer (any 4b to 16b model, through ollama or
+  lm studio or anything with an openai-style api) play each other while gk engine grades every move. the page only
+  talks to localhost. setup steps are in the new-game dialog under "how to connect". two rule sets:
+  - **legal only**: a model's answer that isn't a legal move is asked again (3 tries), then a random legal move is
+    played for it and counted.
+  - **anything goes**: illegal moves are played on the board and graded on their own scale, with diamond badges:
+    **rilliant** (illegal and 10%+ better than the best legal move), **i-tricky** (2 to 10% better), **i-good**
+    (about the same), **i-mistake** (5 to 20% worse), **i-blunder** (20%+ worse), **friendly fire** (takes its own
+    piece) and **regicide** (takes the king, which ends the game).
 - **show every move.** a switch that grades every legal move in the position, lists them under all 12 grades with
   the definition of each, puts grade badges on the target squares of whatever piece you pick, and draws arrows for a
   whole grade when you click it. works on any position in the game, not just the current one.
@@ -32,6 +41,9 @@ open `chess/index.html` in a browser. that's it. (serving the folder with any st
   markdown report, or copy the pgn. finished games are kept in **past games**, exportable as csv or json.
 
 the exact grading rules are in [DESIGN.md](DESIGN.md#5-grading-rules-the-data-behind-every-badge).
+
+pgn exports of "anything goes" games contain moves that aren't legal chess, so other chess programs may refuse to
+load them; the json export keeps everything.
 
 ## credits
 

@@ -441,6 +441,68 @@ input[type="range"]::-moz-range-thumb { width: 24px; height: 24px; border-radius
 .htable .btn { min-height: 36px; padding: 0 12px; }
 .htable .win { color: var(--c-best); } .htable .loss { color: var(--err); } .htable .draw { color: var(--muted); }
 
+/* ---------- local ai vs local ai ---------- */
+.mode-seg span { padding: 0 22px; }
+.fields { display: flex; flex-direction: column; gap: 20px; }
+.servers { display: flex; flex-direction: column; gap: 10px; }
+.server { display: grid; grid-template-columns: 1fr; gap: 6px; }
+.server-top { display: flex; align-items: baseline; gap: 10px; }
+.server-name { font-weight: 600; }
+.server-state { color: var(--muted); font-size: .8125rem; }
+.server-state.ok { color: var(--c-best); }
+.server-state.err { color: var(--err); }
+.server input {
+  min-height: 44px; padding: 0 16px; border-radius: var(--r-ctl); border: 1px solid var(--edge);
+  background: var(--panel); font-variation-settings: "MONO" 1; font-size: .875rem; width: 100%;
+}
+.select {
+  min-height: 44px; padding: 0 16px; border-radius: var(--r-ctl); border: 1px solid var(--edge);
+  background: var(--panel); width: 100%; font-variation-settings: "MONO" 1; font-size: .875rem;
+}
+.check { display: flex; align-items: center; gap: 12px; min-height: 44px; cursor: pointer; }
+.check input { width: 20px; height: 20px; accent-color: var(--accent); margin: 0; }
+.howto summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; color: var(--accent); }
+.howto-body { color: var(--muted); font-size: .875rem; }
+.howto-body p { margin: 10px 0 6px; }
+.howto-body strong, .howto-body code { color: var(--fg); }
+.howto-body code, .howto pre { font-variation-settings: "MONO" 1; }
+.howto pre { margin: 0; padding: 10px 14px; background: var(--panel); border: 1px solid var(--line); color: var(--fg); font-size: .8125rem; white-space: pre-wrap; user-select: all; }
+
+.ailog { border-bottom: 1px solid var(--line); padding-bottom: 12px; margin-bottom: 12px; }
+.ailog-title { margin: 0 0 6px; color: var(--muted); font-size: .8125rem; }
+.ailog-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: .8125rem; }
+.ailog-list li { display: flex; gap: 8px; align-items: baseline; color: var(--muted); }
+.ailog-list .who { color: var(--fg); font-weight: 600; white-space: nowrap; }
+.ailog-list q { color: var(--fg); font-variation-settings: "MONO" 1; quotes: "\201c" "\201d"; overflow-wrap: anywhere; }
+.ailog-list .bad { color: var(--err); }
+.ailog-list .ill { color: var(--c-regicide); }
+.htable .decisive { color: var(--fg); }
+.ill-legend { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.ill-legend li { display: grid; grid-template-columns: 22px 1fr; gap: 10px; align-items: start; font-size: .8125rem; color: var(--muted); }
+.ill-legend strong { color: var(--fg); font-weight: 600; margin-right: 6px; }
+
+/* illegal grades: diamonds, so they read as a different family from the legal circles */
+:root {
+  --c-rilliant: #2ad1c9;
+  --c-i-tricky: #c79bff;
+  --c-i-good: #a8c48e;
+  --c-i-mistake: #f59e4c;
+  --c-i-blunder: #ff5c5c;
+  --c-friendly-fire: #d9d4cc;
+  --c-regicide: #ff5fd2;
+}
+.badge.ill { background: transparent; box-shadow: none; border-radius: 0; }
+.badge.ill .d-bg { fill: var(--bc); stroke: #0b0b0d; stroke-width: 1.6; }
+.b-rilliant { --bc: var(--c-rilliant); }
+.b-i-tricky { --bc: var(--c-i-tricky); }
+.b-i-good { --bc: var(--c-i-good); }
+.b-i-mistake { --bc: var(--c-i-mistake); }
+.b-i-blunder { --bc: var(--c-i-blunder); }
+.b-friendly-fire { --bc: var(--c-friendly-fire); }
+.b-regicide { --bc: var(--c-regicide); }
+.mv.illegal span:last-child { text-decoration: underline dotted var(--c-regicide); text-underline-offset: 3px; }
+.sq.last.ill-last::before { background: rgba(255, 95, 210, .34); }
+
 /* ---------- responsive ---------- */
 @media (max-width: 1100px) {
   :root { --board: min(calc(100vw - 100px), calc(100vh - 220px), 680px); }

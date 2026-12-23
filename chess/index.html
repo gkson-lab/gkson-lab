@@ -10,6 +10,7 @@
   <link rel="icon" href="pieces/wN.svg" type="image/svg+xml">
   <link rel="stylesheet" href="css/chess.css">
   <script src="js/core.js" defer></script>
+  <script src="js/llm.js" defer></script>
   <script src="js/app.js" defer></script>
 </head>
 <body>
@@ -55,6 +56,7 @@
         <button class="btn btn-icon" id="nav-next" type="button" aria-label="next move"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l7 6-7 6"/></svg></button>
         <button class="btn btn-icon" id="nav-last" type="button" aria-label="latest move"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17 6v12M7 6l7 6-7 6"/></svg></button>
         <span class="nav-gap"></span>
+        <button class="btn" id="btn-pause" type="button" hidden>pause</button>
         <button class="btn btn-quiet" id="btn-hint" type="button">hint</button>
         <button class="btn btn-quiet" id="btn-undo" type="button">take back</button>
         <button class="btn btn-quiet" id="btn-flip" type="button">flip</button>
@@ -88,6 +90,10 @@
 
       <section class="pane" id="pane-moves" role="tabpanel" aria-labelledby="tab-moves">
         <div class="result" id="result" hidden></div>
+        <div class="ailog" id="ailog" hidden>
+          <p class="ailog-title">what the ais said</p>
+          <ol class="ailog-list" id="ailog-list" aria-live="polite"></ol>
+        </div>
         <p class="explain" id="explain" aria-live="polite"></p>
         <ol class="movelist" id="movelist" aria-label="move list"></ol>
         <p class="empty" id="moves-empty">no moves yet. white starts.</p>
@@ -104,6 +110,12 @@
     <form method="dialog" class="dlg-body" id="form-new">
       <h2 class="dlg-title" id="new-title">new game</h2>
 
+      <div class="seg mode-seg" role="radiogroup" aria-label="game type">
+        <label><input type="radio" name="mode" value="engine" checked><span>you vs gk engine</span></label>
+        <label><input type="radio" name="mode" value="ai"><span>local ai vs local ai</span></label>
+      </div>
+
+      <div id="engine-fields" class="fields">
       <fieldset class="field">
         <legend>engine plays</legend>
         <div class="styles" id="styles" role="radiogroup" aria-label="engine plays">
@@ -143,6 +155,69 @@
           <label><input type="radio" name="color" value="r"><span>random</span></label>
         </div>
       </fieldset>
+      </div>
+
+      <div id="ai-fields" class="fields" hidden>
+        <p class="help">two language models running on this computer play each other. any model from 4b to 16b parameters
+          works, served by ollama or lm studio (or anything with an openai-style api). the page only talks to localhost.</p>
+
+        <fieldset class="field">
+          <legend>servers on this computer</legend>
+          <div class="servers" id="servers"></div>
+          <div><button type="button" class="btn" id="ai-scan">look again</button></div>
+          <details class="howto" id="howto">
+            <summary>how to connect ollama or lm studio</summary>
+            <div class="howto-body">
+              <p><strong>ollama</strong>: install it from ollama.com, pull a model or two in the 4b to 16b range, for example:</p>
+              <pre>ollama pull gemma3:4b
+ollama pull qwen3:8b
+ollama pull llama3.1:8b
+ollama pull gemma3:12b
+ollama pull phi4:14b</pre>
+              <p>then let this page talk to it. browsers send a page's address with every request, and ollama only answers
+                addresses it trusts, so set <code>OLLAMA_ORIGINS</code> and restart ollama:</p>
+              <p class="os">windows (powershell or cmd), then quit ollama from the tray and start it again:</p>
+              <pre>setx OLLAMA_ORIGINS "<span class="origin">*</span>"</pre>
+              <p class="os">macos, then quit and reopen the ollama app:</p>
+              <pre>launchctl setenv OLLAMA_ORIGINS "<span class="origin">*</span>"</pre>
+              <p class="os">linux:</p>
+              <pre>OLLAMA_ORIGINS="<span class="origin">*</span>" ollama serve</pre>
+              <p><strong>lm studio</strong>: load a model, open the developer tab, start the server (port 1234) and turn on
+                <em>enable cors</em> in its settings.</p>
+              <p>chrome may ask to let this page reach devices on your local network the first time. say yes, it's your own computer.</p>
+            </div>
+          </details>
+        </fieldset>
+
+        <fieldset class="field">
+          <legend>white</legend>
+          <select class="select" id="ai-w" aria-label="white model"></select>
+        </fieldset>
+        <fieldset class="field">
+          <legend>black</legend>
+          <select class="select" id="ai-b" aria-label="black model"></select>
+        </fieldset>
+
+        <fieldset class="field">
+          <legend>rules</legend>
+          <div class="seg" role="radiogroup" aria-label="rules">
+            <label><input type="radio" name="airules" value="legal" checked><span>legal only</span></label>
+            <label><input type="radio" name="airules" value="any"><span>anything goes</span></label>
+          </div>
+          <p class="help" id="rules-help"></p>
+          <ul class="ill-legend" id="ill-legend" hidden aria-label="illegal move grades"></ul>
+          <label class="check"><input type="checkbox" id="ai-legal" checked><span>show them the list of legal moves</span></label>
+        </fieldset>
+
+        <fieldset class="field">
+          <legend>pause between moves</legend>
+          <div class="seg" role="radiogroup">
+            <label><input type="radio" name="aidelay" value="0" checked><span>none</span></label>
+            <label><input type="radio" name="aidelay" value="1000"><span>1s</span></label>
+            <label><input type="radio" name="aidelay" value="3000"><span>3s</span></label>
+          </div>
+        </fieldset>
+      </div>
 
       <fieldset class="field">
         <legend>grading depth</legend>
@@ -156,7 +231,7 @@
 
       <div class="dlg-actions">
         <button class="btn btn-quiet" value="cancel" type="submit" id="new-cancel">cancel</button>
-        <button class="btn btn-solid" value="start" type="submit" autofocus>start</button>
+        <button class="btn btn-solid" value="start" type="submit" id="new-start" autofocus>start</button>
       </div>
     </form>
   </dialog>
