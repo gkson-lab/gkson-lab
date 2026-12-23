@@ -50,6 +50,15 @@
         <span class="taken" id="taken-bottom" aria-label="pieces taken"></span>
       </div>
 
+      <div class="summon" id="summon" hidden role="group" aria-label="summon a piece">
+        <span class="summon-label">summon <span class="pts" id="summon-pts"></span></span>
+        <button type="button" class="btn btn-sm" data-summon="Q"></button>
+        <button type="button" class="btn btn-sm" data-summon="R"></button>
+        <button type="button" class="btn btn-sm" data-summon="B"></button>
+        <button type="button" class="btn btn-sm" data-summon="N"></button>
+        <button type="button" class="btn btn-sm" data-summon="P"></button>
+      </div>
+
       <div class="nav" aria-label="move navigation">
         <button class="btn btn-icon" id="nav-first" type="button" aria-label="first move"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 6v12M17 6l-7 6 7 6"/></svg></button>
         <button class="btn btn-icon" id="nav-prev" type="button" aria-label="previous move"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-7 6 7 6"/></svg></button>
@@ -91,7 +100,7 @@
       <section class="pane" id="pane-moves" role="tabpanel" aria-labelledby="tab-moves">
         <div class="result" id="result" hidden></div>
         <div class="ailog" id="ailog" hidden>
-          <p class="ailog-title">what the ais said</p>
+          <p class="ailog-title">log</p>
           <ol class="ailog-list" id="ailog-list" aria-live="polite"></ol>
         </div>
         <p class="explain" id="explain" aria-live="polite"></p>
@@ -121,9 +130,21 @@
         <div class="seg" role="radiogroup" aria-label="rules">
           <label><input type="radio" name="airules" value="legal" checked><span>legal only</span></label>
           <label><input type="radio" name="airules" value="any"><span>anything goes</span></label>
+          <label><input type="radio" name="airules" value="anarchy"><span>full anarchy</span></label>
         </div>
         <p class="help" id="rules-help"></p>
         <ul class="ill-legend" id="ill-legend" hidden aria-label="illegal move grades"></ul>
+        <div class="anarchy-opts" id="anarchy-opts" hidden>
+          <p class="sub-legend">summons</p>
+          <p class="help" id="summon-help"></p>
+          <p class="sub-legend">events</p>
+          <div class="seg" role="radiogroup" aria-label="how often events happen">
+            <label><input type="radio" name="events" value="0.1"><span>rare</span></label>
+            <label><input type="radio" name="events" value="0.2" checked><span>normal</span></label>
+            <label><input type="radio" name="events" value="0.35"><span>wild</span></label>
+          </div>
+          <ul class="ill-legend" id="event-legend" aria-label="events"></ul>
+        </div>
       </fieldset>
 
       <div id="engine-fields" class="fields">

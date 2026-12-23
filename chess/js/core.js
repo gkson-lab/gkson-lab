@@ -487,6 +487,142 @@ function GKChessCore(asWorker) {
     return ok(cands[0], to, promo);
   };
 
+  // ---------- full anarchy: board edits (summons, events) ----------
+  // edits: [[sq, piece]] applied in order. passTurn: the side to move hands over the turn (a summon).
+  // pieces are never removed by an edit unless the same edit puts them somewhere else (no direct killing).
+  Pos.prototype.applyEdits = function (edits, passTurn) {
+    var h1 = this.h1, h2 = this.h2, b = this.b;
+    if (this.ep >= 0) { h1 ^= ZE1[this.ep & 7]; h2 ^= ZE2[this.ep & 7]; this.ep = -1; }
+    h1 ^= ZC1[this.castle]; h2 ^= ZC2[this.castle];
+    for (var i = 0; i < edits.length; i++) {
+      var sq = edits[i][0], p = edits[i][1], old = b[sq];
+      if (old) { h1 ^= Z1[old * 128 + sq]; h2 ^= Z2[old * 128 + sq]; }
+      b[sq] = p;
+      if (p) { h1 ^= Z1[p * 128 + sq]; h2 ^= Z2[p * 128 + sq]; }
+      if ((p & 7) === KING) this.king[p >> 3] = sq;
+      this.castle &= CASTLE_MASK[sq];
+    }
+    h1 ^= ZC1[this.castle]; h2 ^= ZC2[this.castle];
+    if (passTurn) {
+      if (this.side === BLACK) this.full++;
+      this.side ^= 1; h1 ^= ZS1; h2 ^= ZS2;
+    }
+    this.half = 0; // repetition can't look back past an edit
+    this.h1 = h1; this.h2 = h2;
+  };
+  var SUMMON_COST = [0, 2, 4, 4, 6, 10, 0];
+  var START_POINTS = 2;
+  Pos.prototype.canSummon = function (type, sq) {
+    if (type < PAWN || type > QUEEN || (sq & 0x88) || this.b[sq]) return false;
+    var r = sq >> 4;
+    // pawns only on your own half (ranks 2-4 for white, 5-7 for black): no summoning one step from promotion
+    if (type === PAWN) return this.side === WHITE ? r >= 1 && r <= 3 : r >= 4 && r <= 6;
+    return true;
+  };
+  Pos.prototype.summon = function (type, sq) { this.applyEdits([[sq, type | (this.side << 3)]], true); };
+
+  function encodeEdits(edits) { return edits.map(function (e) { return sqName(e[0]) + PCH[e[1]]; }).join(','); }
+  function decodeEdits(str) {
+    if (!str) return [];
+    return str.split(',').map(function (t) { return [nameSq(t.slice(0, 2)), PCH.indexOf(t[2])]; });
+  }
+
+  // ---------- random events. none of them removes a piece, and kings never move except in mirror world ----------
+  var EVENTS = {
+    reinforce: { name: 'reinforcements', def: 'each side gets a free pawn on an empty square on its own half.' },
+    storm: { name: 'teleport storm', def: 'one random piece of each side (not the king) jumps to a random empty square.' },
+    defection: { name: 'defection', def: 'a random piece (not a king) switches sides.' },
+    party: { name: 'promotion party', def: 'a random pawn of each side turns into a knight, bishop or rook.' },
+    demotion: { name: 'demotion', def: 'a random knight, bishop, rook or queen of each side turns into a pawn.' },
+    mirror: { name: 'mirror world', def: 'the whole board flips left to right. castling rights are gone.' },
+    quake: { name: 'earthquake', def: 'every piece except the kings shakes one square in a random direction, if there is room.' },
+    rain: { name: 'summon rain', def: 'both sides get 3 extra summon points.' },
+    swap: { name: 'identity crisis', def: 'every knight becomes a bishop and every bishop becomes a knight.' },
+    charge: { name: 'pawn charge', def: 'every pawn of one side steps forward one square, if it can.' }
+  };
+  function rollEvent(pos, rnd) {
+    rnd = rnd || Math.random;
+    var b = pos.b, ids = Object.keys(EVENTS);
+    var pick = function (a) { return a[Math.floor(rnd() * a.length)]; };
+    var squares = function (fn) { var out = []; for (var sq = 0; sq < 128; sq++) { if (sq & 0x88) { sq += 7; continue; } if (fn(sq, b[sq])) out.push(sq); } return out; };
+    var pawnOk = function (sq) { var r = sq >> 4; return r > 0 && r < 7; };
+    var name = function (p) { return (p & 8 ? 'black' : 'white') + '\'s ' + ['', 'pawn', 'knight', 'bishop', 'rook', 'queen', 'king'][p & 7]; };
+    for (var tries = 0; tries < 8; tries++) {
+      var id = pick(ids), edits = [], text = [], points = 0, sq, p, c, list;
+      if (id === 'reinforce') {
+        for (c = 0; c < 2; c++) {
+          list = squares(function (s, q) { var r = s >> 4; return !q && (c === WHITE ? r >= 1 && r <= 3 : r >= 4 && r <= 6); });
+          if (!list.length) continue;
+          sq = pick(list); edits.push([sq, PAWN | (c << 3)]); text.push('a ' + (c ? 'black' : 'white') + ' pawn appears on ' + sqName(sq));
+        }
+      } else if (id === 'storm') {
+        var taken = {};
+        for (c = 0; c < 2; c++) {
+          list = squares(function (s, q) { return q && (q >> 3) === c && (q & 7) !== KING; });
+          if (!list.length) continue;
+          var from = pick(list); p = b[from];
+          var dests = squares(function (s, q) { return !q && !taken[s] && ((p & 7) !== PAWN || pawnOk(s)); });
+          if (!dests.length) continue;
+          var to = pick(dests); taken[to] = 1;
+          edits.push([from, 0], [to, p]); text.push(name(p) + ' on ' + sqName(from) + ' jumps to ' + sqName(to));
+        }
+      } else if (id === 'defection') {
+        list = squares(function (s, q) { return q && (q & 7) !== KING; });
+        if (list.length) { sq = pick(list); p = b[sq]; edits.push([sq, p ^ 8]); text.push(name(p) + ' on ' + sqName(sq) + ' switches sides'); }
+      } else if (id === 'party') {
+        for (c = 0; c < 2; c++) {
+          list = squares(function (s, q) { return q === (PAWN | (c << 3)); });
+          if (!list.length) continue;
+          sq = pick(list); var t = pick([KNIGHT, BISHOP, ROOK]);
+          edits.push([sq, t | (c << 3)]); text.push(name(b[sq]) + ' on ' + sqName(sq) + ' becomes a ' + ['', '', 'knight', 'bishop', 'rook'][t]);
+        }
+      } else if (id === 'demotion') {
+        for (c = 0; c < 2; c++) {
+          list = squares(function (s, q) { var t = q & 7; return q && (q >> 3) === c && t >= KNIGHT && t <= QUEEN && pawnOk(s); });
+          if (!list.length) continue;
+          sq = pick(list); edits.push([sq, PAWN | (c << 3)]); text.push(name(b[sq]) + ' on ' + sqName(sq) + ' becomes a pawn');
+        }
+      } else if (id === 'mirror') {
+        for (var r = 0; r < 8; r++) for (var f = 0; f < 4; f++) {
+          var a1 = r * 16 + f, a2 = r * 16 + 7 - f;
+          if (b[a1] !== b[a2]) { edits.push([a1, b[a2]], [a2, b[a1]]); }
+        }
+        if (edits.length) text.push('the board flips left to right');
+      } else if (id === 'quake') {
+        var nb = Array.prototype.slice.call(b), order = squares(function (s, q) { return q && (q & 7) !== KING; });
+        order.sort(function () { return rnd() - 0.5; });
+        var moved = 0;
+        order.forEach(function (s) {
+          var q = nb[s], d = pick(KI), n = s + d;
+          if ((n & 0x88) || nb[n] || ((q & 7) === PAWN && !pawnOk(n))) return;
+          nb[n] = q; nb[s] = 0; moved++;
+        });
+        for (sq = 0; sq < 128; sq++) { if (sq & 0x88) { sq += 7; continue; } if (nb[sq] !== b[sq]) edits.push([sq, nb[sq]]); }
+        // clear squares first, then fill, so a piece never lands on itself mid-edit
+        edits.sort(function (x, y) { return (x[1] ? 1 : 0) - (y[1] ? 1 : 0); });
+        if (moved) text.push(moved + ' piece' + (moved === 1 ? '' : 's') + ' shift' + (moved === 1 ? 's' : '') + ' a square');
+      } else if (id === 'rain') {
+        points = 3; text.push('both sides get 3 summon points');
+      } else if (id === 'swap') {
+        list = squares(function (s, q) { var t = q & 7; return t === KNIGHT || t === BISHOP; });
+        list.forEach(function (s) { var q = b[s]; edits.push([s, (q & 8) | ((q & 7) === KNIGHT ? BISHOP : KNIGHT)]); });
+        if (list.length) text.push(list.length + ' knights and bishops trade places in the job market');
+      } else if (id === 'charge') {
+        c = rnd() < 0.5 ? WHITE : BLACK;
+        var fwd = c === WHITE ? 16 : -16;
+        list = squares(function (s, q) { return q === (PAWN | (c << 3)); });
+        // front pawns first so the ones behind can follow into the gap
+        list.sort(function (x, y) { return c === WHITE ? (y >> 4) - (x >> 4) : (x >> 4) - (y >> 4); });
+        var occ = Array.prototype.slice.call(b), n2 = 0;
+        list.forEach(function (s) { var t2 = s + fwd; if (!(t2 & 0x88) && !occ[t2] && pawnOk(t2)) { occ[t2] = occ[s]; occ[s] = 0; edits.push([s, 0], [t2, PAWN | (c << 3)]); n2++; } });
+        if (n2) text.push(n2 + ' ' + (c ? 'black' : 'white') + ' pawn' + (n2 === 1 ? '' : 's') + ' charge' + (n2 === 1 ? 's' : '') + ' forward');
+      }
+      if (!edits.length && !points) continue;
+      return { id: id, name: EVENTS[id].name, text: text.join(', ') + '.', edits: edits, points: points, code: '~' + id + ':' + encodeEdits(edits) };
+    }
+    return null;
+  }
+
   // long notation for a move that may be illegal: Qd1-h5, Nb1xb5, e7-e8=Q
   Pos.prototype.longName = function (from, to, promo) {
     var p = this.b[from], t = p & 7;
@@ -1144,14 +1280,28 @@ function GKChessCore(asWorker) {
   function bookMoves(pos) { if (!BOOK) buildBook(); return (BOOK[pos.key()] || []).slice(); }
 
   // ---------- game helpers ----------
+  function plainUci(tok) {
+    if (!tok) return null;
+    tok = tok.split('|')[0];
+    if (tok[0] === '@') return null;
+    return tok.replace('!', '');
+  }
   function buildPos(startFen, moves) {
     var p = new Pos().load(startFen || START_FEN);
     for (var i = 0; i < moves.length; i++) {
-      // "!e1e5" is a move played under "anything goes" rules: apply it as is
-      if (moves[i][0] === '!') { p.forceUci(moves[i].slice(1)); continue; }
-      var m = p.findUci(moves[i]);
-      if (!m) throw new Error('illegal move in history: ' + moves[i]);
-      p.make(m);
+      // a history entry: "e2e4" legal move, "!e1e5" anything-goes move, "@Nf5" summon,
+      // each optionally followed by "|~event:edits" for an event that happened right after it
+      var parts = moves[i].split('|'), tok = parts[0];
+      if (tok[0] === '!') p.forceUci(tok.slice(1));
+      else if (tok[0] === '@') p.summon(' PNBRQK'.indexOf(tok[1]), nameSq(tok.slice(2, 4)));
+      else {
+        var m = p.findUci(tok);
+        if (!m) throw new Error('illegal move in history: ' + moves[i]);
+        p.make(m);
+      }
+      for (var k = 1; k < parts.length; k++) {
+        if (parts[k][0] === '~') p.applyEdits(decodeEdits(parts[k].slice(parts[k].indexOf(':') + 1)), false);
+      }
     }
     return p;
   }
@@ -1170,8 +1320,9 @@ function GKChessCore(asWorker) {
       return res;
     }
     var t0 = now();
+    lastMoveUci = plainUci(lastMoveUci);
     var ctx = { pos: pos, legal: legal, lastTo: lastMoveUci ? nameSq(lastMoveUci.slice(2, 4)) : -1, lastWasCapture: false, threatBefore: 0 };
-    if (moves.length) {
+    if (moves.length && lastMoveUci && moves[moves.length - 1].indexOf('|') < 0 && moves[moves.length - 1][0] !== '!') {
       // was the previous move a capture? (for "recapture" exclusion of great moves)
       var prev = buildPos(startFen, moves.slice(0, -1));
       var pm = prev.findUci(moves[moves.length - 1]);
@@ -1341,10 +1492,54 @@ function GKChessCore(asWorker) {
     return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
   }
 
-  function think(startFen, moves, elo, style, styleMs) {
+  // full anarchy: the best summon the side to move can afford, judged by a short search after it
+  function bestSummon(pos, points, budgetMs) {
+    var types = [QUEEN, ROOK, BISHOP, KNIGHT, PAWN].filter(function (t) { return SUMMON_COST[t] <= points; });
+    if (!types.length) return null;
+    resetSearch(budgetMs);
+    var best = null, us = pos.side, b = pos.b;
+    for (var ti = 0; ti < types.length && !S.stop; ti++) {
+      for (var sq = 0; sq < 128 && !S.stop; sq++) {
+        if (sq & 0x88) { sq += 7; continue; }
+        if (!pos.canSummon(types[ti], sq)) continue;
+        // try it, then put everything back exactly
+        var saved = { castle: pos.castle, ep: pos.ep, half: pos.half, full: pos.full, h1: pos.h1, h2: pos.h2, side: pos.side };
+        pos.summon(types[ti], sq);
+        var sc = -search(pos, 2, -INF, INF, 1, true);
+        b[sq] = 0;
+        pos.castle = saved.castle; pos.ep = saved.ep; pos.half = saved.half; pos.full = saved.full; pos.h1 = saved.h1; pos.h2 = saved.h2; pos.side = saved.side;
+        if (S.stop) break;
+        // a cheaper summon has to earn its keep: points are worth something too
+        sc -= SUMMON_COST[types[ti]] * 12;
+        if (!best || sc > best.score) best = { type: types[ti], sq: sq, score: sc };
+      }
+    }
+    S.stop = false;
+    return best;
+  }
+
+  function think(startFen, moves, elo, style, styleMs, anarchy) {
+    var r0 = thinkMove(startFen, moves, elo, style, styleMs);
+    if (!anarchy || !r0 || anarchy.points < SUMMON_COST[PAWN]) return r0;
+    var pos = buildPos(startFen, moves);
+    // taking a hanging king beats any summon
+    if (r0.score >= MATE_BOUND) return r0;
+    var t0 = now();
+    // what the chosen move is worth on the same short search the summons get
+    var m = r0.uci[0] === '!' ? 0 : pos.findUci(r0.uci), moveScore;
+    resetSearch(400);
+    if (m) { pos.make(m); moveScore = -search(pos, 2, -INF, INF, 1, true); pos.unmake(); } else moveScore = pos.evaluate();
+    var bs = bestSummon(pos, anarchy.points, Math.max(300, (strength(elo).time || 600) * 0.6));
+    if (bs && bs.score > moveScore + 60) {
+      return { uci: '@' + ' PNBRQK'[bs.type] + sqName(bs.sq), summon: true, score: bs.score, depth: 2, nodes: S.nodes, ms: r0.ms + (now() - t0) };
+    }
+    return r0;
+  }
+
+  function thinkMove(startFen, moves, elo, style, styleMs) {
     if (style) {
       var t1 = now();
-      var an = analyze(startFen, moves, styleMs || 900, moves[moves.length - 1] || null);
+      var an = analyze(startFen, moves, styleMs || 900, plainUci(moves[moves.length - 1]));
       if (!an.moves.length) return null;
       var ps = pickStyled(an, style);
       return { uci: ps.uci, got: ps.got, style: style, analysis: an, score: 0, depth: an.depth, nodes: 0, ms: now() - t1 };
@@ -1396,7 +1591,7 @@ function GKChessCore(asWorker) {
   var api = {
     START_FEN: START_FEN, Pos: Pos, moveUci: moveUci, sqName: sqName, nameSq: nameSq, to64: to64,
     buildPos: buildPos, analyze: analyze, think: think, pickStyled: pickStyled, STYLE_CHAIN: STYLE_CHAIN, perft: perft, classifyAll: classifyAll,
-    winProb: winProb, classifyIllegal: classifyIllegal, ILLEGAL: ILLEGAL, scoreToCp: scoreToCp, mateIn: mateIn, accuracyFromLoss: accuracyFromLoss,
+    winProb: winProb, classifyIllegal: classifyIllegal, rollEvent: rollEvent, EVENTS: EVENTS, SUMMON_COST: SUMMON_COST, START_POINTS: START_POINTS, plainUci: plainUci, ILLEGAL: ILLEGAL, scoreToCp: scoreToCp, mateIn: mateIn, accuracyFromLoss: accuracyFromLoss,
     CATEGORIES: CATEGORIES, strength: strength, bookMoves: bookMoves, ttClear: ttClear,
     MATE: MATE, MATE_BOUND: MATE_BOUND,
     F_CAP: F_CAP, F_EP: F_EP, F_CASTLE: F_CASTLE, F_PROMO: F_PROMO
@@ -1407,7 +1602,7 @@ function GKChessCore(asWorker) {
       var d = e.data;
       try {
         var out;
-        if (d.cmd === 'think') out = think(d.startFen, d.moves, d.elo, d.style, d.styleMs);
+        if (d.cmd === 'think') out = think(d.startFen, d.moves, d.elo, d.style, d.styleMs, d.anarchy);
         else if (d.cmd === 'analyze') out = analyze(d.startFen, d.moves, d.timeMs, d.lastMove, function (partial) {
           self.postMessage({ id: d.id, ok: true, partial: true, result: partial });
         });

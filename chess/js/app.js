@@ -145,7 +145,8 @@
   function killGraders() { inflight = {}; graders.forEach(function (g) { g.kill(); }); }
 
   // ---------- game helpers ----------
-  function uciList(n) { return S.game.moves.slice(0, n === undefined ? S.game.moves.length : n).map(function (m) { return m.uci; }); }
+  // history tokens for the core: the move, plus any event that happened right after it
+  function uciList(n) { return S.game.moves.slice(0, n === undefined ? S.game.moves.length : n).map(function (m) { return m.uci + (m.ev ? '|' + m.ev.code : ''); }); }
   function prefixKey(ply) { return S.game.id + '|' + uciList(ply).join(' '); }
   function haveAnalysis(ply) { var a = S.analyses[ply]; return !!(a && a.key === prefixKey(ply)); }
   function analysisAt(ply) { return haveAnalysis(ply) ? S.analyses[ply].data : null; }
@@ -155,7 +156,20 @@
   function hasAI(g) { return !!(g && (g.mode === 'ai' || g.mode === 'vsai')); }
   function aiSide(g, c) { return !!g && (g.mode === 'ai' || (g.mode === 'vsai' && c !== g.player)); }
   function rulesOf(g) { return (g && (g.rules || g.aiRules)) || 'legal'; }
-  function anything(g) { return rulesOf(g) === 'any'; }
+  function anything(g) { var r = rulesOf(g); return r === 'any' || r === 'anarchy'; } // illegal moves allowed
+  function anarchy(g) { return rulesOf(g) === 'anarchy'; }
+  var SUMMON_TYPES = { P: 1, N: 2, B: 3, R: 4, Q: 5 };
+  var PIECE_WORD = ['', 'pawn', 'knight', 'bishop', 'rook', 'queen', 'king'];
+  // summon points for a colour after the first `upto` moves: start with some, +1 per move made, minus summons, plus rain
+  function pointsAt(g, upto, color) {
+    var pts = C.START_POINTS;
+    for (var i = 0; i < upto && i < g.moves.length; i++) {
+      var m = g.moves[i];
+      if (m.color === color) pts += m.kind === 'summon' ? -C.SUMMON_COST[SUMMON_TYPES[m.uci[1]]] : 1;
+      if (m.ev && m.ev.points) pts += m.ev.points;
+    }
+    return pts;
+  }
   function playersTurn() { return S.game && !isAI(S.game) && !isOver() && turn() === S.game.player; }
   function atLive() { return S.view === S.game.moves.length; }
   function canPlay() { return playersTurn() && atLive() && !S.thinking; }
@@ -199,7 +213,7 @@
     if (g.mode === 'vsai') return { a: you, b: eng, aName: 'you', bName: g.ai[eng].model, aShort: 'you', bShort: 'ai' };
     return { a: you, b: eng, aName: 'you', bName: engineName(), aShort: 'you', bShort: 'engine' };
   }
-  function aiRulesName(g) { return anything(g) ? 'anything goes' : 'legal only'; }
+  function aiRulesName(g) { return anarchy(g) ? 'full anarchy' : anything(g) ? 'anything goes' : 'legal only'; }
   function colorName(c) { return c === 'w' ? 'white' : 'black'; }
 
   // ---------- new game / restore ----------
@@ -218,6 +232,7 @@
     S.aiPaused = false; S.aiError = null; S.aiLog = [];
     S.game.mode = opts.mode || 'engine';
     S.game.rules = opts.rules || 'legal';
+    if (S.game.rules === 'anarchy') S.game.events = opts.events || 0.2;
     if (opts.mode === 'ai' || opts.mode === 'vsai') {
       S.game.ai = opts.ai; S.game.aiShowLegal = opts.aiShowLegal; S.game.aiDelay = opts.aiDelay || 0;
       if (opts.mode === 'ai') { S.game.player = null; S.flipped = false; }
@@ -264,7 +279,13 @@
   function applyMove(uci, by, dragged, extra) {
     var pos = S.live, color = turn(), rec;
     var wasLive = atLive();
-    if (uci[0] === '!') {
+    if (uci[0] === '@') {
+      // full anarchy: a summon onto an empty square, which uses the turn
+      var st = SUMMON_TYPES[uci[1]], ssq = C.nameSq(uci.slice(2, 4));
+      if (!st || !pos.canSummon(st, ssq) || pointsAt(S.game, S.game.moves.length, color) < C.SUMMON_COST[st]) return false;
+      pos.summon(st, ssq);
+      rec = { uci: uci, san: uci[1] + '@' + uci.slice(2, 4), color: color, by: by, cls: null, illegal: true, kind: 'summon' };
+    } else if (uci[0] === '!') {
       // anything goes: an illegal move, played as is
       var u = uci.slice(1), from = C.nameSq(u.slice(0, 2)), to = C.nameSq(u.slice(2, 4));
       var target = pos.b[to];
@@ -283,6 +304,7 @@
     }
     if (extra) rec.ai = extra;
     S.game.moves.push(rec);
+    maybeEvent(rec);
     S.animate = dragged || reduceMotion.matches ? null : { uci: rec.uci.replace('!', ''), ply: S.game.moves.length };
     // in an ai game, don't drag someone who is looking back at an older move to the new one
     if (isAI(S.game) && !wasLive) {
@@ -298,6 +320,20 @@
     save(); render(); pump();
     nextTurn();
     return true;
+  }
+
+  // full anarchy: after a move, sometimes something happens. never twice in a row, never in the first couple of moves
+  function maybeEvent(rec) {
+    var g = S.game, n = g.moves.length;
+    if (!anarchy(g) || n < 4 || !S.live.hasKings()) return;
+    var prev = g.moves[n - 2];
+    if (prev && prev.ev) return;
+    if (Math.random() >= (g.events || 0.2)) return;
+    var ev = C.rollEvent(S.live);
+    if (!ev) return;
+    S.live.applyEdits(ev.edits, false);
+    rec.ev = { code: ev.code, id: ev.id, name: ev.name, text: ev.text, points: ev.points || 0 };
+    logAI(null, '<span class="evn">' + esc(ev.name) + '</span> ' + esc(ev.text));
   }
 
   function checkEnd() {
@@ -330,7 +366,8 @@
     S.thinking = true; S.engineError = null; render();
     var token = ++engineToken, t0 = performance.now();
     var ply = S.game.moves.length, key = prefixKey(ply);
-    engine.run({ cmd: 'think', startFen: S.game.startFen, moves: uciList(), elo: S.game.elo, style: S.game.style || null, styleMs: S.game.depth || 1500 }).then(function (r) {
+    var anarchyInfo = anarchy(S.game) ? { points: pointsAt(S.game, ply, turn()) } : null;
+    engine.run({ cmd: 'think', startFen: S.game.startFen, moves: uciList(), elo: S.game.elo, style: S.game.style || null, styleMs: S.game.depth || 1500, anarchy: anarchyInfo }).then(function (r) {
       var wait = Math.max(0, 420 - (performance.now() - t0));
       setTimeout(function () {
         if (token !== engineToken) return;
@@ -367,7 +404,9 @@
     var anyRules = anything(g);
     var pgn = '';
     g.moves.forEach(function (m, i) { pgn += (i % 2 === 0 ? (i / 2 + 1) + '. ' : '') + m.san + ' '; });
-    var messages = window.GKLLM.buildMessages({ color: color, pgn: pgn.trim(), fen: pos.fen(), legalSan: legalSan, showLegal: g.aiShowLegal, inCheck: pos.inCheck() });
+    var myPts = anarchy(g) ? pointsAt(g, g.moves.length, color) : 0;
+    var messages = window.GKLLM.buildMessages({ color: color, pgn: pgn.trim(), fen: pos.fen(), legalSan: legalSan, showLegal: g.aiShowLegal, inCheck: pos.inCheck(),
+      rules: rulesOf(g), points: myPts, costs: { P: C.SUMMON_COST[1], N: C.SUMMON_COST[2], B: C.SUMMON_COST[3], R: C.SUMMON_COST[4], Q: C.SUMMON_COST[5] } });
     var info = { model: side.model, tries: 0, bad: [], fallback: false, reply: '', ms: 0 };
     S.thinking = true; S.aiError = null; S.aiStart = performance.now();
     aiCtrl = new AbortController();
@@ -399,6 +438,17 @@
         if (token !== aiToken) return;
         S.aiLoad = null;
         info.ms += r.ms; info.reply = window.GKLLM.stripThinking(r.text).slice(0, 300);
+        if (anarchy(g)) {
+          var dr = window.GKLLM.parseSummon(r.text);
+          if (dr) {
+            var dsq = C.nameSq(dr.sq), dt = SUMMON_TYPES[dr.piece];
+            if (pos.canSummon(dt, dsq) && myPts >= C.SUMMON_COST[dt]) {
+              logAI(color, who + ' <q>' + esc(dr.piece + '@' + dr.sq) + '</q> ' + (r.ms / 1000).toFixed(1) + 's <span class="evn">summons a ' + PIECE_WORD[dt] + '</span>');
+              finish('@' + dr.piece + dr.sq);
+              return;
+            }
+          }
+        }
         var got = anyRules ? window.GKLLM.parseAny(r.text, legal, resolve) : (function () { var l = window.GKLLM.parseMove(r.text, legal); return l ? { legal: l } : null; })();
         var secs = (r.ms / 1000).toFixed(1) + 's';
         if (got && got.legal) {
@@ -609,6 +659,10 @@
     var last = S.view > 0 ? S.game.moves[S.view - 1] : null;
     var lu = last ? last.uci.replace('!', '') : '';
     var lf = last ? C.nameSq(lu.slice(0, 2)) : -1, lt = last ? C.nameSq(lu.slice(2, 4)) : -1;
+    if (last && last.kind === 'summon') { lf = -1; lt = C.nameSq(last.uci.slice(2, 4)); }
+    var evSq = {};
+    if (last && last.ev && last.ev.code) last.ev.code.slice(last.ev.code.indexOf(':') + 1).split(',').forEach(function (t) { if (t) evSq[C.nameSq(t.slice(0, 2))] = 1; });
+    var summonType = S.summoning && canPlay() ? SUMMON_TYPES[S.summoning] : 0;
     var checkSq = pos.hasKings() && pos.inCheck() ? pos.king[pos.side] : -1;
     var targets = {};
     if (S.selected >= 0) legalFrom(pos, S.selected).forEach(function (m) { targets[(m >> 7) & 127] = m; });
@@ -627,6 +681,8 @@
       if (sq === checkSq) c += ' check';
       if (p) c += ' has-piece';
       if (play && p && (p >> 3) === pos.side) c += ' can-pick';
+      if (evSq[sq]) c += ' ev-sq';
+      if (summonType && pos.canSummon(summonType, sq)) c += ' summon-target';
       if (targets[sq] !== undefined) c += ' target';
       else if (anyTargets && sq !== S.selected && !(p && (p & 7) === 6 && (p >> 3) === pos.side)) c += ' any-target';
       el.className = c;
@@ -766,10 +822,24 @@
     if (!promoEl.hidden) { promoEl.hidden = true; }
     if (!canPlay()) { if (S.selected >= 0) { S.selected = -1; render(); } return; }
     var pos = S.live, p = pos.b[sq];
+    if (S.summoning) {
+      var stype = SUMMON_TYPES[S.summoning], piece = S.summoning;
+      S.summoning = null;
+      if (pos.canSummon(stype, sq)) { applyMove('@' + piece + C.sqName(sq), 'you'); return; }
+      render(); return;
+    }
     if (S.selected >= 0 && S.selected !== sq && tryMove(S.selected, sq, false)) return;
     if (p && (p >> 3) === pos.side) { selectSq(S.selected === sq ? -1 : sq); return; }
     if (S.selected >= 0) { S.selected = -1; render(); }
   }
+
+  $('#summon').addEventListener('click', function (e) {
+    var b = e.target.closest('[data-summon]'); if (!b || b.disabled) return;
+    S.summoning = S.summoning === b.dataset.summon ? null : b.dataset.summon;
+    S.selected = -1;
+    render();
+  });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && S.summoning) { S.summoning = null; render(); } });
 
   boardEl.addEventListener('click', function (e) {
     var b = e.target.closest('.sq'); if (!b) return;
@@ -856,12 +926,14 @@
         var sd = S.game.ai[c];
         var h2 = esc(sd.model) + ' <span class="elo-small">' + colorName(c) + (sd.size ? ' · ' + window.GKLLM.sizeLabel(sd.size) : '') + '</span>';
         if (S.thinking && turn() === c) h2 += ' <span class="thinking">thinking</span>';
+        if (anarchy(S.game)) h2 += ' <span class="pts" title="summon points">' + pointsAt(S.game, S.view, c) + ' pts</span>';
         return h2;
       }
       var mine = c === S.game.player;
       var h = mine ? 'you <span class="elo-small">' + colorName(c) + '</span>'
         : engineName() + ' <span class="elo-small">' + engineSetting(S.game) + '</span>';
       if (!mine && S.thinking) h += ' <span class="thinking">thinking</span>';
+      if (anarchy(S.game)) h += ' <span class="pts" title="summon points">' + pointsAt(S.game, S.view, c) + ' pts</span>';
       return h;
     };
     $('#name-top').innerHTML = label(top);
@@ -913,17 +985,20 @@
   function mvBtn(i) {
     var m = S.game.moves[i];
     var b = m.cls ? badge(m.cls.cat) : pendingBadge();
-    return '<button type="button" class="mv' + (S.view === i + 1 ? ' current' : '') + (m.illegal ? ' illegal' : '') + '" data-ply="' + (i + 1) + '" aria-label="' + esc(m.san) + (m.illegal ? ', illegal' : '') + ', ' + (m.cls ? m.cls.cat : 'grading') + '">' + b + '<span>' + esc(m.san) + '</span></button>';
+    return '<button type="button" class="mv' + (S.view === i + 1 ? ' current' : '') + (m.illegal ? ' illegal' : '') + '" data-ply="' + (i + 1) + '" aria-label="' + esc(m.san) + (m.kind === 'summon' ? ', summon' : m.illegal ? ', illegal' : '') + ', ' + (m.cls ? m.cls.cat : 'grading') + (m.ev ? ', then ' + esc(m.ev.name) : '') + '">' + b + '<span>' + esc(m.san) + '</span>' + (m.ev ? '<span class="ev-mark" aria-hidden="true">' + BOLT + '</span>' : '') + '</button>';
   }
   $('#movelist').addEventListener('click', function (e) {
     var b = e.target.closest('.mv'); if (!b) return;
     goTo(+b.dataset.ply);
   });
 
+  var BOLT = '<svg viewBox="0 0 24 24"><path class="bolt" d="M13.5 2 5 13.5h5.5L9.5 22 19 9.5h-5.6z"/></svg>';
   function explainHtml(mv) {
     if (!mv) return '';
+    var evTxt = mv.ev ? ' <span class="pts">then: ' + esc(mv.ev.name) + '.</span> ' + esc(mv.ev.text) : '';
     var c = mv.cls, san = '<strong>' + esc(mv.san) + '</strong>';
-    if (!c) return pendingBadge() + '<span>' + san + ' is being graded.</span>';
+    if (mv.kind === 'summon') san = '<strong>' + esc(mv.san) + '</strong> (a summoned ' + PIECE_WORD[SUMMON_TYPES[mv.uci[1]]] + ')';
+    if (!c) return pendingBadge() + '<span>' + san + ' is being graded.' + evTxt + '</span>';
     var best = c.best ? '<strong>' + esc(c.best.san) + '</strong> (' + fmtEval(c.best.cp, c.best.mate) + ')' : '';
     var ev = ' eval after: ' + fmtEval(c.cp, c.mate) + ' for ' + moverName(S.game, mv) + '.';
     var gain = ' it ends up ' + pct(c.gain || 0) + ' win chance better than the best legal move, ' + best + '.';
@@ -959,7 +1034,8 @@
       if (a.fallback) bits.push('it never gave a playable move, so this one was picked at random');
       t += ' (' + bits.join('; ') + ')';
     }
-    return badge(c.cat) + '<span>' + t + (c.cat === 'regicide' ? '' : ev) + '</span>';
+    if (mv.kind === 'summon') t = t.replace(/illegal, and/g, 'a summon, and').replace(/: illegal,/g, ': a summon,');
+    return badge(c.cat) + '<span>' + t + (c.cat === 'regicide' ? '' : ev) + evTxt + '</span>';
   }
 
   // ---------- every move panel ----------
@@ -1032,7 +1108,9 @@
     ORDER.concat(ILL).forEach(function (k) { out.w.cats[k] = 0; out.b.cats[k] = 0; });
     g.moves.forEach(function (m) {
       var s = out[m.color];
-      if (m.illegal) s.illegal++;
+      if (m.kind === 'summon') s.summons = (s.summons || 0) + 1;
+      else if (m.illegal) s.illegal++;
+      if (m.ev) out.events = (out.events || 0) + 1;
       if (m.ai) { s.asked++; s.ms += m.ai.ms || 0; s.bad += (m.ai.bad || []).length; if (m.ai.fallback) s.fallback++; }
       if (!m.cls) { out.pending++; return; }
       s.n++; s.sum += C.accuracyFromLoss(m.cls.loss); s.cats[m.cls.cat]++;
@@ -1084,6 +1162,7 @@
     };
     var rows = ORDER.map(row).join('');
     if (anything(g)) rows += ILL.map(row).join('');
+    if (anarchy(g)) rows += stat('summons', s[you].summons || 0, s[eng].summons || 0) + stat('illegal moves', s[you].illegal, s[eng].illegal);
     if (hasAI(g)) {
       rows += stat('bad answers', s[you].bad, s[eng].bad) + stat('random fallbacks', s[you].fallback, s[eng].fallback) +
         stat('avg answer time', s[you].asked ? (s[you].ms / s[you].asked / 1000).toFixed(1) + 's' : 0, s[eng].asked ? (s[eng].ms / s[eng].asked / 1000).toFixed(1) + 's' : 0);
@@ -1122,7 +1201,8 @@
       else t = esc(sd.model) + ' (' + colorName(turn()) + ') to move.';
     } else if (S.engineError) t = 'the engine hit a problem: ' + esc(S.engineError) + '.';
     else if (S.thinking) t = engineName() + ' (' + engineSetting(g) + ') is thinking.';
-    else if (playersTurn()) t = '<strong>your move</strong>' + (S.live.inCheck() ? ', you\'re in check.' : '.');
+    else if (playersTurn() && S.summoning) t = '<strong>summon a ' + PIECE_WORD[SUMMON_TYPES[S.summoning]] + '</strong>: click an empty square. esc to cancel.';
+    else if (playersTurn()) t = '<strong>your move</strong>' + (anarchy(g) ? ' (or a summon)' : '') + (S.live.hasKings() && S.live.inCheck() ? ', you\'re in check.' : '.');
     else t = 'waiting for the engine.';
     if (!atLive()) t += ' you\'re looking at move ' + Math.ceil(S.view / 2 || 0) + (S.view ? (S.view % 2 ? ' (white)' : ' (black)') : ', the start') + '.';
     st.innerHTML = t;
@@ -1158,9 +1238,9 @@
     if (b.dataset.act === 'setup') openNew();
     if (b.dataset.act === 'rematch') {
       var og = S.game;
-      if (isAI(og)) newGame({ mode: 'ai', depth: og.depth, ai: { w: og.ai.b, b: og.ai.w }, rules: rulesOf(og), aiShowLegal: og.aiShowLegal, aiDelay: og.aiDelay });
-      else if (og.mode === 'vsai') newGame({ mode: 'vsai', color: og.player, depth: og.depth, ai: { w: og.ai[og.player === 'w' ? 'b' : 'w'] }, rules: rulesOf(og), aiShowLegal: og.aiShowLegal });
-      else newGame({ elo: og.elo, color: og.player, depth: og.depth, style: og.style, rules: rulesOf(og) });
+      if (isAI(og)) newGame({ mode: 'ai', depth: og.depth, ai: { w: og.ai.b, b: og.ai.w }, rules: rulesOf(og), events: og.events, aiShowLegal: og.aiShowLegal, aiDelay: og.aiDelay });
+      else if (og.mode === 'vsai') newGame({ mode: 'vsai', color: og.player, depth: og.depth, ai: { w: og.ai[og.player === 'w' ? 'b' : 'w'] }, rules: rulesOf(og), events: og.events, aiShowLegal: og.aiShowLegal });
+      else newGame({ elo: og.elo, color: og.player, depth: og.depth, style: og.style, rules: rulesOf(og), events: og.events });
     }
   });
 
@@ -1177,9 +1257,22 @@
     $('#btn-undo').disabled = !g.moves.some(function (m) { return m.by === 'you'; });
     $('#btn-hint').disabled = !canPlay();
     $('#btn-resign').disabled = isOver() || !n;
+    var tray = $('#summon'), showTray = anarchy(g) && canPlay();
+    tray.hidden = !showTray;
+    if (showTray) {
+      var pts = pointsAt(g, g.moves.length, g.player);
+      $('#summon-pts').textContent = pts + ' pts';
+      tray.querySelectorAll('[data-summon]').forEach(function (b) {
+        var k = b.dataset.summon, t = SUMMON_TYPES[k], cost = C.SUMMON_COST[t];
+        b.innerHTML = '<img src="' + pieceSrc(t | (g.player === 'b' ? 8 : 0)) + '" alt="">' + cost;
+        b.disabled = pts < cost;
+        b.setAttribute('aria-label', 'summon a ' + PIECE_WORD[t] + ', ' + cost + ' points');
+        b.setAttribute('aria-pressed', String(S.summoning === k));
+      });
+    } else S.summoning = null;
     var log = $('#ailog');
-    log.hidden = !hasAI(g) || !S.aiLog.length;
-    if (hasAI(g)) $('#ailog-list').innerHTML = S.aiLog.map(function (l) { return '<li>' + l.html + '</li>'; }).join('');
+    log.hidden = !(hasAI(g) || anarchy(g)) || !S.aiLog.length;
+    if (hasAI(g) || anarchy(g)) $('#ailog-list').innerHTML = S.aiLog.map(function (l) { return '<li>' + l.html + '</li>'; }).join('');
     $('#sw-every').checked = S.every;
   }
 
@@ -1369,11 +1462,20 @@
     });
   }
   function syncRules() {
-    var any = document.querySelector('input[name="airules"]:checked').value === 'any';
+    var rv = document.querySelector('input[name="airules"]:checked').value;
+    var any = rv === 'any' || rv === 'anarchy';
+    var an = $('#anarchy-opts');
+    an.hidden = rv !== 'anarchy';
+    if (rv === 'anarchy' && !$('#event-legend').innerHTML) {
+      $('#summon-help').textContent = 'on your turn you can summon a piece onto an empty square instead of moving (pawns only on your own half): pawn ' + C.SUMMON_COST[1] + ', knight ' + C.SUMMON_COST[2] + ', bishop ' + C.SUMMON_COST[3] + ', rook ' + C.SUMMON_COST[4] + ', queen ' + C.SUMMON_COST[5] + ' points. everyone starts with ' + C.START_POINTS + ' and earns 1 for every move made. the engine and the ais summon too. summons are graded like illegal moves.';
+      $('#event-legend').innerHTML = Object.keys(C.EVENTS).map(function (k) { var e = C.EVENTS[k]; return '<li><span class="ev-glyph" aria-hidden="true">' + BOLT + '</span><span><strong>' + e.name + '</strong>' + e.def + '</span></li>'; }).join('');
+    }
     var leg = $('#ill-legend');
     leg.hidden = !any;
     if (any && !leg.innerHTML) leg.innerHTML = ILL.map(function (k) { return '<li>' + badge(k) + '<span><strong>' + k + '</strong>' + INFO[k].def + '</span></li>'; }).join('');
-    $('#rules-help').textContent = any
+    $('#rules-help').textContent = rv === 'anarchy'
+      ? 'everything in anything goes, plus summons and random events. nothing ever removes a piece directly: summons only land on empty squares and events only move, change or add pieces. pieces still get captured the normal way.'
+      : any
       ? 'illegal moves count. drag your pieces anywhere: they get played and graded on their own scale, with diamond badges so they never get mixed up with legal grades. gk engine still plays legally, but it will take a king you leave hanging. an ai may play illegal moves too.'
       : 'normal chess. only legal moves can be played.';
   }
@@ -1421,6 +1523,7 @@
     var st = S.settings;
     document.querySelectorAll('input[name="mode"]').forEach(function (r) { r.checked = r.value === (st.mode || 'engine'); });
     document.querySelectorAll('input[name="airules"]').forEach(function (r) { r.checked = r.value === (st.rules || aiCfg.rules || 'legal'); });
+    document.querySelectorAll('input[name="events"]').forEach(function (r) { r.checked = +r.value === +(st.events || 0.2); });
     document.querySelectorAll('input[name="aidelay"]').forEach(function (r) { r.checked = +r.value === +(aiCfg.delay || 0); });
     $('#ai-legal').checked = aiCfg.showLegal !== false;
     syncRules(); syncMode();
@@ -1437,7 +1540,8 @@
     if (dlgNew.returnValue !== 'start') { if (!S.game) openNew(); return; }
     var mode = document.querySelector('input[name="mode"]:checked').value;
     var rules = document.querySelector('input[name="airules"]:checked').value;
-    S.settings.rules = rules;
+    var events = +document.querySelector('input[name="events"]:checked').value;
+    S.settings.rules = rules; S.settings.events = events;
     if (mode === 'ai' || mode === 'vsai') {
       var pickModel = function (key) {
         for (var i = 0; i < aiModels.length; i++) if (aiModels[i].server + '|' + aiModels[i].base + '|' + aiModels[i].id === key) return aiModels[i];
@@ -1455,8 +1559,8 @@
       S.settings.mode = mode; S.settings.depth = dep; if (mode === 'vsai') S.settings.color = col;
       store('gkchess-settings', S.settings);
       var side = function (m) { return { model: m.label || m.id, id: m.id, server: m.server, base: m.base, size: m.size }; };
-      if (mode === 'vsai') newGame({ mode: 'vsai', color: col, depth: dep, ai: { w: side(mw) }, rules: rules, aiShowLegal: aiCfg.showLegal });
-      else newGame({ mode: 'ai', depth: dep, ai: { w: side(mw), b: side(mb) }, rules: rules, aiShowLegal: aiCfg.showLegal, aiDelay: aiCfg.delay });
+      if (mode === 'vsai') newGame({ mode: 'vsai', color: col, depth: dep, ai: { w: side(mw) }, rules: rules, events: events, aiShowLegal: aiCfg.showLegal });
+      else newGame({ mode: 'ai', depth: dep, ai: { w: side(mw), b: side(mb) }, rules: rules, events: events, aiShowLegal: aiCfg.showLegal, aiDelay: aiCfg.delay });
       return;
     }
     var color = document.querySelector('input[name="color"]:checked').value;
@@ -1465,7 +1569,7 @@
     var style = document.querySelector('input[name="style"]:checked').value || null;
     S.settings = { elo: elo, color: color, depth: depth, every: S.every, style: style, mode: 'engine', rules: rules };
     store('gkchess-settings', S.settings);
-    newGame({ elo: elo, color: color, depth: depth, style: style, rules: rules });
+    newGame({ elo: elo, color: color, depth: depth, style: style, rules: rules, events: events });
   });
   dlgNew.addEventListener('cancel', function (e) { if (!S.game) e.preventDefault(); });
   $('#btn-new').onclick = openNew;
@@ -1490,7 +1594,8 @@
     else if (g.player === 'w') tags.push(['BlackElo', String(g.elo)]); else tags.push(['WhiteElo', String(g.elo)]);
     tags.push(['Termination', g.reason || 'unterminated']);
     tags.push(['Annotator', 'gk engine grader']);
-    if (anything(g)) tags.push(['Rules', 'anything goes (illegal moves allowed)']);
+    if (anarchy(g)) { tags.push(['Rules', 'full anarchy (illegal moves, summons as drops, events)']); tags.push(['Variant', 'gk chess full anarchy']); }
+    else if (anything(g)) tags.push(['Rules', 'anything goes (illegal moves allowed)']);
     if (hasAI(g)) {
       tags.push(['Mode', isAI(g) ? 'ai vs ai' : 'you vs ai']);
       var ss = summary(g);
@@ -1518,6 +1623,7 @@
         toks.push('{ ' + cm.replace(/[{}]/g, '') + ' }');
         needNum = true;
       }
+      if (m.ev) { toks.push('{ event: ' + (m.ev.name + '. ' + m.ev.text).replace(/[{}]/g, '') + ' }'); needNum = true; }
     });
     toks.push(g.result);
     var lines = [], line = '';
@@ -1550,7 +1656,9 @@
         var c = m.cls;
         return {
           ply: i + 1, moveNumber: Math.floor(i / 2) + 1, color: colorName(m.color), by: m.by, san: m.san, uci: m.uci.replace('!', ''),
-          illegal: !!m.illegal,
+          illegal: !!m.illegal && m.kind !== 'summon',
+          summon: m.kind === 'summon' ? { piece: PIECE_WORD[SUMMON_TYPES[m.uci[1]]], square: m.uci.slice(2, 4) } : null,
+          event: m.ev ? { name: m.ev.name, what: m.ev.text, summonPoints: m.ev.points || 0 } : null,
           ai: m.ai ? { model: m.ai.model, seconds: +(m.ai.ms / 1000).toFixed(2), badAnswers: m.ai.bad || [], randomFallback: !!m.ai.fallback, wrote: m.ai.illegalToken || null, reply: m.ai.reply } : null,
           grade: c ? c.cat : null,
           winChanceLost: c ? +c.loss.toFixed(4) : null,

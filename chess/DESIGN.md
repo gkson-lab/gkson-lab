@@ -38,6 +38,8 @@ Dial: ENERGY 3 / RHYTHM 4 / MOTION 2
 | built-in ai (webllm) | the models run in the page itself, so playing against an ai needs no other app. loaded only when an ai option is opened. |
 | anything goes for every game type | illegal play is the point of the mode, so you get to do it too, not only the ais. |
 | dashed outline on hover (anything goes) | shows where a picked piece can land illegally without covering the board in 60 markers. |
+| full anarchy: summons + events | the chaos mode asked for: both sides can add pieces and the board itself misbehaves, but no rule ever deletes a piece, so captures stay the only way to lose material. |
+| gold dashed squares + bolt marks | an event changes squares nobody moved; outlining them (and marking the move it followed) shows exactly what happened. |
 | local ai vs local ai | lets two small local models play while the grader keeps score: a way to watch how they actually play chess. |
 | diamond badges for illegal grades | illegal moves need their own grades, and a different silhouette (diamond, not circle) means they can't be mistaken for legal ones even without colour. |
 | "what the ais said" log | shows each model's raw answer, retries and illegal moves, so a grade is never a mystery. |
@@ -128,6 +130,12 @@ illegal one is also regicide.
 
 **local ai turns.** each model gets the game so far, the fen, and (optionally) its legal moves, and must answer in
 san. replies are read after stripping `<think>` blocks; markdown, castling with zeros and uci are accepted.
+
+**full anarchy.** summons cost pawn 2, knight 4, bishop 4, rook 6, queen 10; start 2, +1 per move made, +3 on summon
+rain. a summon only lands on an empty square (pawns: your own half only, so no summoning next to promotion) and uses
+the turn. after each move, 10/20/35% (rare/normal/wild) chance of an event, never on two plies in a row, not in the
+first 4. events are stored with the move they followed ("e2e4|~storm:b1.,e5N") so a game replays exactly. gk engine
+summons when a 2-ply search after its best summon (minus 12cp per point spent) beats its chosen move by 60cp.
 
 accuracy per move = `103.1668 * e^(-0.04354 * loss%) - 3.1669`, averaged per side.
 

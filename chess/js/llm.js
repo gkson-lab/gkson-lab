@@ -205,10 +205,18 @@
     var color = o.color === 'w' ? 'white' : 'black';
     var sys = 'You are playing a game of chess as ' + color + '. When it is your turn, reply with exactly one legal move ' +
       'in standard algebraic notation (SAN), for example e4, Nf3, exd5, O-O, e8=Q. Reply with the move only, no explanation.';
+    if (o.rules === 'any') sys += ' In this game illegal moves are allowed too: whatever move you write gets played if the piece exists.';
+    if (o.rules === 'anarchy') {
+      var cs = o.costs || {};
+      sys += ' This is full anarchy chess: illegal moves are allowed and get played. Instead of moving, you may summon one of your own pieces ' +
+        'onto any empty square using drop notation, for example N@f5 or Q@d4 (pawns only on your own half of the board). Summon costs in points: pawn ' + cs.P + ', knight ' + cs.N +
+        ', bishop ' + cs.B + ', rook ' + cs.R + ', queen ' + cs.Q + '. Random events may change the board between turns. Pieces only leave the board when captured.';
+    }
     var user = (o.pgn ? 'The game so far: ' + o.pgn + '\n' : 'The game is just starting.\n') +
       'Current position (FEN): ' + o.fen + '\n' +
       'You are ' + color + ' and it is your move.' + (o.inCheck ? ' You are in check.' : '') + '\n' +
       (o.showLegal ? 'Your legal moves: ' + o.legalSan.join(', ') + '\n' : '') +
+      (o.rules === 'anarchy' ? 'You have ' + o.points + ' summon points.\n' : '') +
       'Your move:';
     return [{ role: 'system', content: sys }, { role: 'user', content: user }];
   }
@@ -284,6 +292,17 @@
     return null;
   }
 
+  // full anarchy: "N@f5", or "summon a knight on f5". returns { piece: 'N', sq: 'f5' } or null
+  function parseSummon(reply) {
+    var text = stripThinking(reply);
+    if (!text) return null;
+    var m = text.match(/(^|[^A-Za-z])([PNBRQ])\s*@\s*([a-h][1-8])(?![0-9])/);
+    if (m) return { piece: m[2], sq: m[3] };
+    m = text.match(/summon(?:s|ing)?\s+(?:a|an|my)?\s*(pawn|knight|bishop|rook|queen)\s+(?:on|at|to|onto)\s+([a-h][1-8])/i);
+    if (m) return { piece: { pawn: 'P', knight: 'N', bishop: 'B', rook: 'R', queen: 'Q' }[m[1].toLowerCase()], sq: m[2].toLowerCase() };
+    return null;
+  }
+
   // what the model seemed to say, for the log
   function said(reply) {
     var text = stripThinking(reply);
@@ -296,6 +315,6 @@
   window.GKLLM = {
     SERVERS: SERVERS, MIN_B: MIN_B, MAX_B: MAX_B, sizeOf: sizeOf, inRange: inRange, sizeLabel: sizeLabel,
     probe: probe, probeBuiltin: probeBuiltin, prettyBuiltin: prettyBuiltin, builtin: B, ask: ask, buildMessages: buildMessages, retryNote: retryNote,
-    parseMove: parseMove, parseAny: parseAny, said: said, stripThinking: stripThinking
+    parseMove: parseMove, parseAny: parseAny, parseSummon: parseSummon, said: said, stripThinking: stripThinking
   };
 })();
